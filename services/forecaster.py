@@ -65,24 +65,39 @@ class ForecasterService:
         except Exception as err:
             print(f"[MODELS] Load error: {err}")
 
+    @staticmethod
+    def _inverse_col(scaler, scaled_vals: np.ndarray, col_idx: int) -> list[float]:
+        arr = np.asarray(scaled_vals, dtype=np.float32).ravel()[:6]
+        dummy = np.zeros((len(arr), 7), dtype=np.float32)
+        dummy[:, col_idx] = arr
+        return scaler.inverse_transform(dummy)[:, col_idx].tolist()
+
     def predict_6_steps(self, timesteps_2d: np.ndarray, layer2_risk: int) -> dict:
         scaled_xgb = self.scaler_xgb.transform(timesteps_2d).reshape(1, -1)
         scaled_lgb = self.scaler_lgb.transform(timesteps_2d).reshape(1, -1)
 
-        soil_pred = self.xgb_soil.predict(scaled_xgb)
-        flow_pred = self.lgb_flow.predict(scaled_lgb)
+        soil_scaled = self.xgb_soil.predict(scaled_xgb)
+        flow_scaled = self.lgb_flow.predict(scaled_lgb)
 
         if layer2_risk in (1, 2):
-            dist_pred = self.lgb_dist.predict(scaled_lgb)
+            dist_scaled = self.lgb_dist.predict(scaled_lgb)
+            dist_scaler = self.scaler_lgb
             active_model, dist_model_id = "LightGBM", "cloud-lgb-dist"
         else:
-            dist_pred = self.xgb_dist.predict(scaled_xgb)
+            dist_scaled = self.xgb_dist.predict(scaled_xgb)
+            dist_scaler = self.scaler_xgb
             active_model, dist_model_id = "XGBoost", "cloud-xgb-dist"
 
+        # Scaler feature order from Cloud_training.ipynb:
+        # [0: flow_rate_l_min, 1: distance_cm, 2: rain_raw, 3: soil_raw, 4: tds_voltage, 5: tank_fullness, 6: rain_rolling_sum_6]
+        dist_real = [round(float(x), 2) for x in self._inverse_col(dist_scaler, dist_scaled, 1)]
+        flow_real = [round(float(x), 2) for x in self._inverse_col(self.scaler_lgb, flow_scaled, 0)]
+        soil_real = [round(float(x), 1) for x in self._inverse_col(self.scaler_xgb, soil_scaled, 3)]
+
         return {
-            "distance": [round(float(x), 2) for x in np.asarray(dist_pred).ravel()[:6]],
-            "flow": [round(float(x), 2) for x in np.asarray(flow_pred).ravel()[:6]],
-            "soil": [round(float(x), 1) for x in np.asarray(soil_pred).ravel()[:6]],
+            "distance": dist_real,
+            "flow": flow_real,
+            "soil": soil_real,
             "active_model": active_model,
             "dist_model_id": dist_model_id,
         }

@@ -8,6 +8,7 @@ class TelemetryPayload(BaseModel):
     sequence: list[float] = Field(..., description="Flat array of 36 timesteps x 7 features (252 floats)")
     layer2_risk: int = Field(..., ge=0, le=3, description="Fog class: 0=Safe, 1=Warning, 2=Danger, 3=Fault")
     station_id: str = Field(default="0")
+    edge_ai_score: float = Field(default=4.0)
     overflow_alert: bool = Field(default=False)
     ai_anomaly_alert: bool = Field(default=False)
     valve_opening_pct: int = Field(default=20, ge=0, le=100)

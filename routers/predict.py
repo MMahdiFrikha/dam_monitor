@@ -22,12 +22,13 @@ def predict_horizon(payload: TelemetryPayload):
 
     timesteps_2d = raw_array.reshape(36, 7)
     latest = timesteps_2d[-1]
-    curr_distance = float(latest[0])
-    curr_rain_raw = int(latest[1])
-    curr_flow_rate = float(latest[2])
+    # Exact scaler feature order: [flow_rate_l_min, distance_cm, rain_raw, soil_raw, tds_voltage, tank_fullness, rain_rolling_sum_6]
+    curr_flow_rate = float(latest[0])
+    curr_distance = float(latest[1])
+    curr_rain_raw = int(latest[2])
     curr_soil_raw = int(latest[3])
     curr_tds_voltage = float(latest[4])
-    curr_edge_ai_score = float(latest[5])
+    curr_edge_ai_score = float(payload.edge_ai_score)
 
     # Layer 2 Fault Isolation: log Class 3 telemetry, skip Cloud forecasting
     if payload.layer2_risk == 3:
