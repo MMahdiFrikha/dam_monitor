@@ -1,2 +1,11 @@
-﻿__pycache__/
-*.pyc
+﻿# Secrets & Environment
+.env
+.env.*
+!.env.example
+env/
+*.pem
+*.key
+__pycache__/
+*.py[cod]
+venv/
+.venv/
