@@ -7,6 +7,7 @@ from fastapi import APIRouter, HTTPException, Query
 from config import BENI_MTIR_LAT, BENI_MTIR_LON, CRITICAL_CLEARANCE_CM, DEFAULT_STATION_ID
 import database as db
 from schemas import OperatorActionCreate, SensorCalibrationUpdate
+from services.forecaster import forecaster
 from services.weather import build_weather_override, fetch_open_meteo, fuse_weather_with_forecast
 
 router = APIRouter(tags=["Dashboard & Sensors"])
@@ -29,6 +30,7 @@ def _parse_horizon(val: Any) -> list[float]:
 def dashboard_latest(
     station_id: str = DEFAULT_STATION_ID,
     override_precip_6h_mm: float | None = Query(default=None, ge=0.0, le=300.0),
+    override_precip_24h_mm: float | None = Query(default=None, ge=0.0, le=600.0),
     override_rain_prob_pct: int | None = Query(default=None, ge=0, le=100),
     override_temp_c: float | None = Query(default=None, ge=-10.0, le=55.0),
     override_humidity_pct: int | None = Query(default=None, ge=0, le=100),
@@ -40,6 +42,7 @@ def dashboard_latest(
         v is not None
         for v in (
             override_precip_6h_mm,
+            override_precip_24h_mm,
             override_rain_prob_pct,
             override_temp_c,
             override_humidity_pct,
@@ -48,9 +51,11 @@ def dashboard_latest(
     )
 
     if has_override:
+        p6 = override_precip_6h_mm if override_precip_6h_mm is not None else 0.0
         weather = build_weather_override(
-            precip_next_6h_mm=override_precip_6h_mm if override_precip_6h_mm is not None else 0.0,
-            rain_probability_pct=override_rain_prob_pct if override_rain_prob_pct is not None else (85 if (override_precip_6h_mm or 0) > 0 else 0),
+            precip_next_6h_mm=p6,
+            precip_next_24h_mm=override_precip_24h_mm,
+            rain_probability_pct=override_rain_prob_pct if override_rain_prob_pct is not None else (85 if (p6 > 0 or (override_precip_24h_mm or 0) > 0) else 0),
             temperature_c=override_temp_c if override_temp_c is not None else 18.0,
             humidity_pct=override_humidity_pct if override_humidity_pct is not None else 75,
             wind_speed_kmh=override_wind_kmh if override_wind_kmh is not None else 15.0,
@@ -75,6 +80,12 @@ def dashboard_latest(
     curr_soil = float(state.get("soil_raw") if state.get("soil_raw") is not None else 2550.0)
     crit_cm = float(state.get("critical_clearance_cm") or CRITICAL_CLEARANCE_CM)
 
+    d_lo, d_hi = forecaster.build_confidence_bands(dist_ai)
+    state["horizon_steps"] = len(dist_ai)
+    state["distance_lower"] = d_lo
+    state["distance_upper"] = d_hi
+    state["confidence_zones"] = forecaster.confidence_zones
+
     state["weather_fused_forecast"] = fuse_weather_with_forecast(
         dist_ai=dist_ai,
         flow_ai=flow_ai,
@@ -82,6 +93,7 @@ def dashboard_latest(
         current_soil_raw=curr_soil,
         weather=weather,
         critical_clearance_cm=crit_cm,
+        empirical_dist_mae=forecaster.empirical_dist_mae,
     )
     return state
 
@@ -95,7 +107,6 @@ def refresh_weather(station_id: str = DEFAULT_STATION_ID):
             weather["weather_id"] = wid
         return weather
 
-    # Never insert fake weather — return last real cached row if available
     cached = db.get_latest_weather(station_id)
     if cached:
         cached["available"] = True

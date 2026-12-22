@@ -7,7 +7,7 @@ from services.forecaster import forecaster
 
 app = FastAPI(
     title="CIVILEA Cloud Forecaster & Dam Intelligence API",
-    version="3.1.0",
+    version="3.2.0",
 )
 
 app.add_middleware(
@@ -27,10 +27,13 @@ app.include_router(mcp.router)
 def home():
     return {
         "status": "CIVILEA Cloud Forecaster running",
-        "version": "3.1.0",
-        "forecaster_bundle": "v3.1-pickle-free (Residual-XGB + DLinear + L1-Flow + SCS Weather Fusion)",
+        "version": "3.2.0",
+        "horizon_steps": forecaster.horizon_steps,
+        "forecaster_bundle": "v3.2-pickle-free-24step (Residual-XGB + DLinear + L1-Flow + SCS Weather Fusion)",
         "models_loaded": forecaster.loaded,
         "db_configured": bool(DATABASE_URL),
         "reference_dam": REFERENCE_DAM_NAME,
         "mcp_endpoint": "/mcp",
+        "mcp_version": "2.0.0",
+        "mcp_capabilities": {"tools": len(mcp.MCP_TOOLS), "resources": len(mcp.MCP_RESOURCES), "prompts": len(mcp.MCP_PROMPTS)},
     }

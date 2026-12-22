@@ -89,13 +89,14 @@ def insert_forecast(
                     telemetry_id, station_id, distance_model_id, flow_model_id, soil_model_id,
                     horizon_steps, prediction_distance, prediction_flow_rate, prediction_soil_raw,
                     min_projected_clearance_cm, breach_step
-                ) VALUES (%s, %s, %s, 'cloud-lgb-flow', 'cloud-xgb-soil', 6, %s, %s, %s, %s, %s)
+                ) VALUES (%s, %s, %s, 'cloud-lgb-flow', 'cloud-xgb-soil', %s, %s, %s, %s, %s, %s)
                 RETURNING forecast_id;
                 """,
                 (
                     telemetry_id,
                     station_id,
                     dist_model_id,
+                    len(dist_horizon),
                     json.dumps(dist_horizon),
                     json.dumps(flow_horizon),
                     json.dumps(soil_horizon),
@@ -209,9 +210,10 @@ def get_latest_dashboard_state(station_id: str = DEFAULT_STATION_ID) -> dict[str
         "overflow_alert": False,
         "valve_opening_pct": 20,
         "distance_model_id": "cloud-xgb-dist",
-        "prediction_distance": [28.4, 28.2, 28.0, 27.9, 27.8, 27.7],
-        "prediction_flow_rate": [14.1, 14.0, 13.8, 13.7, 13.6, 13.5],
-        "prediction_soil_raw": [2210, 2205, 2200, 2198, 2195, 2190],
+        "horizon_steps": 24,
+        "prediction_distance": [round(28.5 - 0.08 * i, 2) for i in range(1, 25)],
+        "prediction_flow_rate": [round(14.2 - 0.05 * i, 2) for i in range(1, 25)],
+        "prediction_soil_raw": [round(2210.0 - 2.0 * i, 1) for i in range(1, 25)],
         "db_connected": False,
     }
 

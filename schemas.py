@@ -6,12 +6,13 @@ from pydantic import BaseModel, Field
 
 class WeatherOverride(BaseModel):
     precip_next_6h_mm: float = Field(default=0.0, ge=0.0, le=300.0, description="Simulated 6h total rainfall (mm)")
+    precip_next_24h_mm: float | None = Field(default=None, ge=0.0, le=600.0, description="Optional simulated 24h total rainfall (mm)")
     rain_probability_pct: int = Field(default=0, ge=0, le=100, description="Simulated rain probability (%)")
     temperature_c: float = Field(default=18.0, ge=-10.0, le=55.0)
     humidity_pct: int = Field(default=65, ge=0, le=100)
     wind_speed_kmh: float = Field(default=12.0, ge=0.0, le=200.0)
-    hourly_precip_mm: list[float] | None = Field(default=None, min_length=6, max_length=6)
-    hourly_prob_pct: list[int] | None = Field(default=None, min_length=6, max_length=6)
+    hourly_precip_mm: list[float] | None = Field(default=None, min_length=6, max_length=24)
+    hourly_prob_pct: list[int] | None = Field(default=None, min_length=6, max_length=24)
 
 
 class TelemetryPayload(BaseModel):
@@ -29,7 +30,7 @@ class TelemetryPayload(BaseModel):
 
 
 class WeatherFusionPreviewRequest(BaseModel):
-    """Stateless Cloud v3.0 + Weather-Fusion test payload (performs ZERO database writes)."""
+    """Stateless Cloud v3.2 (24-step) + Weather-Fusion test payload (performs ZERO database writes)."""
     sequence: list[float] = Field(..., description="Flat array of 36 timesteps x 7 features (252 floats)")
     layer2_risk: int = Field(..., ge=0, le=2, description="Fog class: 0=Safe, 1=Warning, 2=Danger")
     weather_override: WeatherOverride | None = Field(default=None)
