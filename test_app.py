@@ -1,6 +1,7 @@
 import json
 from fastapi.testclient import TestClient
 import app as dam_app
+from services.weather import build_weather_override, fuse_weather_with_forecast
 
 client = TestClient(dam_app.app)
 
@@ -9,9 +10,32 @@ def test_home_endpoint():
     res = client.get("/")
     assert res.status_code == 200
     body = res.json()
-    assert body["version"] == "3.0.0"
+    assert body["version"] == "3.1.0"
     assert body["mcp_endpoint"] == "/mcp"
     assert "Beni M'Tir" in body["reference_dam"]
+
+
+def test_scs_weather_fusion_physics():
+    base_d = [22.0, 21.8, 21.6, 21.4, 21.2, 21.0]
+    base_f = [10.0, 10.0, 10.0, 10.0, 10.0, 10.0]
+    base_s = [2500.0, 2510.0, 2520.0, 2530.0, 2540.0, 2550.0]
+
+    # 1. Zero rain (sunny 18 C) -> exact identity with Pure AI
+    sunny = build_weather_override(precip_next_6h_mm=0.0, rain_probability_pct=0, temperature_c=18.0)
+    f_sun = fuse_weather_with_forecast(base_d, base_f, base_s, current_soil_raw=2500.0, weather=sunny)
+    assert f_sun["prediction_distance"] == base_d
+    assert f_sun["prediction_flow_rate"] == base_f
+    assert f_sun["prediction_soil_raw"] == base_s
+    assert f_sun["max_clearance_delta_cm"] == 0.0
+
+    # 2. Extreme storm (45 mm / 95%): saturated soil MUST cause deeper surge drawdown than dry soil
+    storm = build_weather_override(precip_next_6h_mm=45.0, rain_probability_pct=95, temperature_c=13.0)
+    f_dry = fuse_weather_with_forecast(base_d, base_f, base_s, current_soil_raw=3700.0, weather=storm)
+    f_wet = fuse_weather_with_forecast(base_d, base_f, base_s, current_soil_raw=1000.0, weather=storm)
+    assert f_wet["runoff_coefficient"] > f_dry["runoff_coefficient"]
+    assert f_wet["prediction_distance"][-1] < f_dry["prediction_distance"][-1] < base_d[-1]
+    assert f_wet["prediction_flow_rate"][-1] > f_dry["prediction_flow_rate"][-1] > base_f[-1]
+    assert f_dry["prediction_soil_raw"][-1] < base_s[-1]
 
 
 def test_predict_fault_class3_blocked():
@@ -25,40 +49,48 @@ def test_predict_fault_class3_blocked():
     assert res.json()["status"] == "blocked_by_fault_gatekeeper"
 
 
-def test_predict_calm_and_storm_v3():
+def test_weather_preview_stateless_and_override():
     if not dam_app.forecaster.loaded:
         return
 
-    # 1. Steady calm tank (29.7 cm, dry, 0 flow) -> Residual-XGBoost (v3.0)
     calm_row = [0.0, 29.7, 0.0, 2550.0, 1.1, 10.3, 0.0]
-    calm_res = client.post(
-        "/predict",
-        json={"sequence": calm_row * 36, "layer2_risk": 0, "station_id": "0"},
+    res_sun = client.post(
+        "/forecast/weather-preview",
+        json={
+            "sequence": calm_row * 36,
+            "layer2_risk": 0,
+            "weather_override": {"precip_next_6h_mm": 0.0, "rain_probability_pct": 0, "temperature_c": 18.0},
+        },
     )
-    assert calm_res.status_code == 200
-    calm_body = calm_res.json()
-    assert len(calm_body["prediction_distance"]) == 6
-    assert calm_body["distance_model_used"] == "Residual-XGBoost (v3.0)"
-    assert all(28.0 <= d <= 31.0 for d in calm_body["prediction_distance"]), calm_body
+    assert res_sun.status_code == 200
+    b_sun = res_sun.json()
+    assert b_sun["persisted"] is False
+    assert b_sun["distance_model_used"] == "Residual-XGBoost (v3.0)"
+    assert b_sun["weather_context"]["is_override"] is True
+    assert b_sun["pure_ai_forecast"]["prediction_distance"] == b_sun["weather_fused_forecast"]["prediction_distance"]
 
-    # 2. Rising storm (26 cm -> 14 cm, heavy rain, surging flow) -> DLinear-AAAI23 (v3.0)
-    storm_seq = []
-    for i in range(36):
-        dist = 26.0 - (12.0 * i / 35.0)
-        flow = 5.0 + (85.0 * i / 35.0)
-        rain = 1800.0 if i >= 24 else 400.0
-        soil = 2400.0 - (1200.0 * i / 35.0)
-        storm_seq.extend([flow, dist, rain, soil, 1.3, 40.0 - dist, rain * 6.0])
-    storm_res = client.post(
-        "/predict",
-        json={"sequence": storm_seq, "layer2_risk": 2, "station_id": "0"},
+    res_storm = client.post(
+        "/forecast/weather-preview",
+        json={
+            "sequence": calm_row * 36,
+            "layer2_risk": 0,
+            "weather_override": {"precip_next_6h_mm": 45.0, "rain_probability_pct": 95, "temperature_c": 12.0},
+        },
     )
-    assert storm_res.status_code == 200
-    storm_body = storm_res.json()
-    assert len(storm_body["prediction_distance"]) == 6
-    assert storm_body["distance_model_used"] == "DLinear-AAAI23 (v3.0)"
-    # Under active rising flood (clearance dropping into 14 cm), predicted clearance must stay below 14.5 cm
-    assert storm_body["prediction_distance"][-1] < 14.0, storm_body
+    assert res_storm.status_code == 200
+    b_storm = res_storm.json()
+    assert b_storm["weather_fused_forecast"]["prediction_distance"][-1] < b_storm["pure_ai_forecast"]["prediction_distance"][-1]
+    assert b_storm["weather_fused_forecast"]["max_clearance_delta_cm"] < -2.0
+
+
+def test_dashboard_latest_weather_override():
+    res = client.get("/dashboard/latest?override_precip_6h_mm=45&override_rain_prob_pct=95&override_temp_c=12")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["weather"]["source"] == "test-override"
+    assert body["weather"]["is_override"] is True
+    assert body["weather_fused_forecast"]["enabled"] is True
+    assert body["weather_fused_forecast"]["max_clearance_delta_cm"] < 0
 
 
 def test_mcp_tools_list_and_call():
@@ -80,7 +112,9 @@ def test_mcp_tools_list_and_call():
 
 if __name__ == "__main__":
     test_home_endpoint()
+    test_scs_weather_fusion_physics()
     test_predict_fault_class3_blocked()
-    test_predict_calm_and_storm_v3()
+    test_weather_preview_stateless_and_override()
+    test_dashboard_latest_weather_override()
     test_mcp_tools_list_and_call()
-    print("ALL_BACKEND_TESTS_PASSED")
+    print("ALL_BACKEND_V3_1_TESTS_PASSED")

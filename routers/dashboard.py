@@ -1,26 +1,94 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException
+import json
+from typing import Any
+from fastapi import APIRouter, HTTPException, Query
 
-from config import BENI_MTIR_LAT, BENI_MTIR_LON, DEFAULT_STATION_ID
+from config import BENI_MTIR_LAT, BENI_MTIR_LON, CRITICAL_CLEARANCE_CM, DEFAULT_STATION_ID
 import database as db
 from schemas import OperatorActionCreate, SensorCalibrationUpdate
-from services.weather import fetch_open_meteo
+from services.weather import build_weather_override, fetch_open_meteo, fuse_weather_with_forecast
 
 router = APIRouter(tags=["Dashboard & Sensors"])
 
 
+def _parse_horizon(val: Any) -> list[float]:
+    if isinstance(val, list):
+        return [float(x) for x in val]
+    if isinstance(val, str):
+        try:
+            parsed = json.loads(val)
+            if isinstance(parsed, list):
+                return [float(x) for x in parsed]
+        except Exception:
+            pass
+    return []
+
+
 @router.get("/dashboard/latest")
-def dashboard_latest(station_id: str = DEFAULT_STATION_ID):
+def dashboard_latest(
+    station_id: str = DEFAULT_STATION_ID,
+    override_precip_6h_mm: float | None = Query(default=None, ge=0.0, le=300.0),
+    override_rain_prob_pct: int | None = Query(default=None, ge=0, le=100),
+    override_temp_c: float | None = Query(default=None, ge=-10.0, le=55.0),
+    override_humidity_pct: int | None = Query(default=None, ge=0, le=100),
+    override_wind_kmh: float | None = Query(default=None, ge=0.0, le=200.0),
+):
     state = db.get_latest_dashboard_state(station_id)
-    if state.get("rain_probability_pct") is None:
-        state["weather"] = fetch_open_meteo(BENI_MTIR_LAT, BENI_MTIR_LON)
+
+    has_override = any(
+        v is not None
+        for v in (
+            override_precip_6h_mm,
+            override_rain_prob_pct,
+            override_temp_c,
+            override_humidity_pct,
+            override_wind_kmh,
+        )
+    )
+
+    if has_override:
+        weather = build_weather_override(
+            precip_next_6h_mm=override_precip_6h_mm if override_precip_6h_mm is not None else 0.0,
+            rain_probability_pct=override_rain_prob_pct if override_rain_prob_pct is not None else (85 if (override_precip_6h_mm or 0) > 0 else 0),
+            temperature_c=override_temp_c if override_temp_c is not None else 18.0,
+            humidity_pct=override_humidity_pct if override_humidity_pct is not None else 75,
+            wind_speed_kmh=override_wind_kmh if override_wind_kmh is not None else 15.0,
+        )
+    else:
+        weather = fetch_open_meteo(BENI_MTIR_LAT, BENI_MTIR_LON)
+        if not weather.get("available"):
+            cached = db.get_latest_weather(station_id)
+            if cached:
+                weather = {
+                    **cached,
+                    "available": True,
+                    "stale": True,
+                    "is_override": False,
+                }
+
+    state["weather"] = weather
+
+    dist_ai = _parse_horizon(state.get("prediction_distance"))
+    flow_ai = _parse_horizon(state.get("prediction_flow_rate"))
+    soil_ai = _parse_horizon(state.get("prediction_soil_raw"))
+    curr_soil = float(state.get("soil_raw") if state.get("soil_raw") is not None else 2550.0)
+    crit_cm = float(state.get("critical_clearance_cm") or CRITICAL_CLEARANCE_CM)
+
+    state["weather_fused_forecast"] = fuse_weather_with_forecast(
+        dist_ai=dist_ai,
+        flow_ai=flow_ai,
+        soil_ai=soil_ai,
+        current_soil_raw=curr_soil,
+        weather=weather,
+        critical_clearance_cm=crit_cm,
+    )
     return state
 
 
 @router.get("/weather/refresh")
 def refresh_weather(station_id: str = DEFAULT_STATION_ID):
-    weather = fetch_open_meteo(BENI_MTIR_LAT, BENI_MTIR_LON)
+    weather = fetch_open_meteo(BENI_MTIR_LAT, BENI_MTIR_LON, force_refresh=True)
     if weather.get("available"):
         wid = db.insert_weather(station_id, weather)
         if wid is not None:
@@ -32,6 +100,7 @@ def refresh_weather(station_id: str = DEFAULT_STATION_ID):
     if cached:
         cached["available"] = True
         cached["stale"] = True
+        cached["is_override"] = False
         cached["warning"] = weather.get("error")
         return cached
     return weather
