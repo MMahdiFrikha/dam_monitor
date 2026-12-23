@@ -1073,7 +1073,7 @@ def fetch_historical_analytics(
             "edge_ai_score": round(ai, 2),
             "overflow_alert": bool(r.get("overflow_alert")),
             "ai_anomaly_alert": bool(r.get("ai_anomaly_alert")),
-            "valve_opening_pct": int(r.get("valve_opening_pct") if r.get("valve_opening_pct") is not None else 20),
+            "valve_opening_pct": int(r.get("valve_opening_pct") if r.get("valve_opening_pct") is not None else 0),
         })
 
     def _pct(c: int, denom: int) -> float:

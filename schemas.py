@@ -22,7 +22,7 @@ class TelemetryPayload(BaseModel):
     edge_ai_score: float = Field(default=4.0)
     overflow_alert: bool = Field(default=False)
     ai_anomaly_alert: bool = Field(default=False)
-    valve_opening_pct: int = Field(default=20, ge=0, le=100)
+    valve_opening_pct: int = Field(default=0, ge=0, le=100)
     step_interval_sec: int = Field(
         default=3600,
         ge=10,

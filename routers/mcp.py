@@ -225,7 +225,7 @@ def _compute_piping_assessment(state: dict[str, Any]) -> dict[str, Any]:
     rain = float(state.get("rain_raw") if state.get("rain_raw") is not None else 0.0)
     soil = float(state.get("soil_raw") if state.get("soil_raw") is not None else 2600.0)
     tds = float(state.get("tds_voltage") if state.get("tds_voltage") is not None else 1.1)
-    valve = int(state.get("valve_opening_pct") if state.get("valve_opening_pct") is not None else 20)
+    valve = int(state.get("valve_opening_pct") if state.get("valve_opening_pct") is not None else 0)
 
     fill_pct, _ = _fill_and_volume(dist)
     soil_sat = _soil_saturation(soil)
@@ -288,7 +288,7 @@ def _compute_piping_assessment(state: dict[str, Any]) -> dict[str, Any]:
 def _compute_rapid_drawdown(state: dict[str, Any], target_valve_pct: int, duration_hours: float = 6.0) -> dict[str, Any]:
     dist = float(state.get("distance_cm") if state.get("distance_cm") is not None else 22.0)
     soil = float(state.get("soil_raw") if state.get("soil_raw") is not None else 2200.0)
-    curr_valve = int(state.get("valve_opening_pct") if state.get("valve_opening_pct") is not None else 20)
+    curr_valve = int(state.get("valve_opening_pct") if state.get("valve_opening_pct") is not None else 0)
     soil_sat = _soil_saturation(soil)
     valve_step = target_valve_pct - curr_valve
 
@@ -489,7 +489,7 @@ def _simulate_what_if(state: dict[str, Any], args: dict[str, Any]) -> dict[str, 
     p24 = float(args["precip_next_24h_mm"]) if args.get("precip_next_24h_mm") is not None else p6
     prob = int(args.get("rain_probability_pct", 90))
     proposed_valve = int(args.get("proposed_valve_pct", 60))
-    curr_valve = int(state.get("valve_opening_pct") if state.get("valve_opening_pct") is not None else 20)
+    curr_valve = int(state.get("valve_opening_pct") if state.get("valve_opening_pct") is not None else 0)
     curr_soil = float(state.get("soil_raw") if state.get("soil_raw") is not None else 2200.0)
     crit_cm = float(state.get("critical_clearance_cm") or CRITICAL_CLEARANCE_CM)
 
