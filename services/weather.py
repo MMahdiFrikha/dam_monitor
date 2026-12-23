@@ -175,7 +175,8 @@ def fuse_weather_with_forecast(
     base_soil = [round(float(x), 1) for x in soil_ai[:n_steps]]
     mae_curve = empirical_dist_mae or DEFAULT_EMPIRICAL_DIST_MAE
 
-    soil_sat = max(0.0, min(1.0, (3800.0 - float(current_soil_raw)) / (3800.0 - 850.0)))
+    # Aligned with calibrated ESP32 capacitive soil range: 4050 = dry air (0%), 2250 or below = saturated water (100%)
+    soil_sat = max(0.0, min(1.0, (4050.0 - float(current_soil_raw)) / (4050.0 - 2250.0)))
     runoff_coeff = round(0.25 + 0.65 * soil_sat, 3)
 
     def _bands(vals: list[float]) -> tuple[list[float], list[float]]:

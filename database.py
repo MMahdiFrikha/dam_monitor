@@ -47,10 +47,16 @@ def _format_telemetry_event(row: dict[str, Any]) -> tuple[str, int, str, str]:
 
     detail = f"Crest clearance {dist:.1f} cm · Outflow {flow:.1f} L/min · Anomaly index {score:.2f}"
     if fog == 3 or dist < 0:
+        if dist < 0:
+            msg = "Crest ultrasonic echo signal lost (-1.0 cm) — automatic flood forecast paused for safety."
+        elif float(row.get("tds_voltage") or 1.0) <= 0.08:
+            msg = "Water quality (TDS) probe disconnected (0.00 V) — automatic flood forecast paused for safety."
+        else:
+            msg = "Cross-sensor physics mismatch isolated (Open-Set OOD) — automatic flood forecast paused until verified."
         return (
             "maintenance",
             1,
-            "Water level sensor returned an invalid reading — automatic flood forecast paused for safety.",
+            msg,
             detail,
         )
     if fog == 2 or overflow:
@@ -107,9 +113,15 @@ def ensure_schema() -> bool:
                     ON fact_notifications (station_id, created_at DESC);
                 """
             )
+            cur.execute(
+                """
+                ALTER TABLE fact_forecasts
+                    ADD COLUMN IF NOT EXISTS step_interval_sec INTEGER NOT NULL DEFAULT 3600;
+                """
+            )
             conn.commit()
 
-            # Upgrade v_dashboard_latest safely in its own commit block
+            # Upgrade v_dashboard_latest safely in its own commit block (append new columns at the end only!)
             try:
                 cur.execute(
                     """
@@ -146,7 +158,8 @@ def ensure_schema() -> bool:
                         s.edge_anomaly_threshold,
                         s.heartbeat_sec,
                         s.auto_valve_on_class2,
-                        t.ai_anomaly_alert
+                        t.ai_anomaly_alert,
+                        COALESCE(f.step_interval_sec, 3600) AS forecast_step_interval_sec
                     FROM dim_station s
                     LEFT JOIN LATERAL (
                         SELECT * FROM fact_telemetry ft
@@ -278,6 +291,7 @@ def insert_forecast(
     soil_horizon: list[float],
     min_proj: float,
     breach_step: str | None,
+    step_interval_sec: int = 3600,
 ) -> int | None:
     conn = get_db_connection()
     if not conn:
@@ -289,8 +303,8 @@ def insert_forecast(
                 INSERT INTO fact_forecasts (
                     telemetry_id, station_id, distance_model_id, flow_model_id, soil_model_id,
                     horizon_steps, prediction_distance, prediction_flow_rate, prediction_soil_raw,
-                    min_projected_clearance_cm, breach_step
-                ) VALUES (%s, %s, %s, 'cloud-lgb-flow', 'cloud-xgb-soil', %s, %s, %s, %s, %s, %s)
+                    min_projected_clearance_cm, breach_step, step_interval_sec
+                ) VALUES (%s, %s, %s, 'cloud-lgb-flow', 'cloud-xgb-soil', %s, %s, %s, %s, %s, %s, %s)
                 RETURNING forecast_id;
                 """,
                 (
@@ -303,6 +317,7 @@ def insert_forecast(
                     json.dumps(soil_horizon),
                     min_proj,
                     breach_step,
+                    int(step_interval_sec),
                 ),
             )
             fid = cur.fetchone()[0]
@@ -864,3 +879,300 @@ def fetch_telemetry_history(station_id: str = DEFAULT_STATION_ID, limit: int = 4
             return {"records": rows, "count": len(rows), "db_connected": True}
     finally:
         conn.close()
+
+
+def _soil_pct_calibrated(raw: float) -> float:
+    return round(max(0.0, min(100.0, ((4050.0 - raw) / (4050.0 - 2250.0)) * 100.0)), 1)
+
+
+def fetch_historical_analytics(
+    station_id: str = DEFAULT_STATION_ID,
+    range_key: str = "all",
+    limit: int = 2000,
+) -> dict[str, Any]:
+    """Return full historical telemetry records + expert civil-engineering summary & pie distributions."""
+    empty_payload: dict[str, Any] = {
+        "station_id": station_id,
+        "range": range_key,
+        "db_connected": False,
+        "total_records": 0,
+        "all_records_total": 0,
+        "first_recorded_at": None,
+        "last_recorded_at": None,
+        "span_hours": 0.0,
+        "actions_count": 0,
+        "alerts_count": 0,
+        "clean_rate_pct": 100.0,
+        "class_distribution": [],
+        "storage_distribution": [],
+        "rainfall_distribution": [],
+        "metrics_summary": {},
+        "expert_verdict": {
+            "status": "OPTIMAL",
+            "headline": "Awaiting archived station telemetry.",
+            "findings": [],
+            "recommendations": [],
+        },
+        "records": [],
+    }
+    conn = get_db_connection()
+    if not conn:
+        return empty_payload
+
+    interval_map = {
+        "24h": "24 hours",
+        "7d": "7 days",
+        "30d": "30 days",
+    }
+    interval_sql = interval_map.get(range_key)
+
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute("SELECT COUNT(*) AS cnt FROM fact_telemetry WHERE station_id = %s;", (station_id,))
+            all_total = int(cur.fetchone()["cnt"])
+
+            cur.execute("SELECT COUNT(*) AS cnt FROM fact_operator_actions WHERE station_id = %s;", (station_id,))
+            actions_count = int(cur.fetchone()["cnt"])
+
+            cur.execute(
+                "SELECT COUNT(*) AS cnt FROM fact_notifications WHERE station_id = %s AND severity >= 1;",
+                (station_id,),
+            )
+            alerts_count = int(cur.fetchone()["cnt"])
+
+            if interval_sql:
+                cur.execute(
+                    f"""
+                    SELECT * FROM (
+                        SELECT telemetry_id, recorded_at, station_id, fog_class_id,
+                               distance_cm, flow_rate_l_min, rain_raw, soil_raw,
+                               tds_voltage, edge_ai_score, overflow_alert,
+                               ai_anomaly_alert, valve_opening_pct
+                        FROM fact_telemetry
+                        WHERE station_id = %s
+                          AND recorded_at >= NOW() - INTERVAL '{interval_sql}'
+                        ORDER BY recorded_at DESC
+                        LIMIT %s
+                    ) sub
+                    ORDER BY recorded_at ASC;
+                    """,
+                    (station_id, limit),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT * FROM (
+                        SELECT telemetry_id, recorded_at, station_id, fog_class_id,
+                               distance_cm, flow_rate_l_min, rain_raw, soil_raw,
+                               tds_voltage, edge_ai_score, overflow_alert,
+                               ai_anomaly_alert, valve_opening_pct
+                        FROM fact_telemetry
+                        WHERE station_id = %s
+                        ORDER BY recorded_at DESC
+                        LIMIT %s
+                    ) sub
+                    ORDER BY recorded_at ASC;
+                    """,
+                    (station_id, limit),
+                )
+            rows = [dict(r) for r in cur.fetchall()]
+    finally:
+        conn.close()
+
+    total = len(rows)
+    if total == 0:
+        empty_payload["db_connected"] = True
+        empty_payload["all_records_total"] = all_total
+        empty_payload["actions_count"] = actions_count
+        empty_payload["alerts_count"] = alerts_count
+        return empty_payload
+
+    first_dt = rows[0]["recorded_at"]
+    last_dt = rows[-1]["recorded_at"]
+    span_hours = round(max(0.0, (last_dt - first_dt).total_seconds() / 3600.0), 2) if (first_dt and last_dt) else 0.0
+
+    class_counts = {0: 0, 1: 0, 2: 0, 3: 0}
+    storage_counts = {"drought": 0, "conservation": 0, "optimal": 0, "flood": 0}
+    rain_counts = {"dry": 0, "light": 0, "heavy": 0, "torrential": 0}
+
+    valid_dists: list[float] = []
+    valid_fills: list[float] = []
+    flows: list[float] = []
+    soils_pct: list[float] = []
+    tds_vals: list[float] = []
+    ai_scores: list[float] = []
+    critical_breaches = 0
+    watch_zone = 0
+    potable_tds = 0
+    anomaly_flags = 0
+
+    enriched_records: list[dict[str, Any]] = []
+    for r in rows:
+        fc = int(r.get("fog_class_id") or 0)
+        class_counts[fc] = class_counts.get(fc, 0) + 1
+        dist = float(r.get("distance_cm") if r.get("distance_cm") is not None else -1.0)
+        flow = float(r.get("flow_rate_l_min") or 0.0)
+        rain = int(r.get("rain_raw") or 0)
+        soil = int(r.get("soil_raw") if r.get("soil_raw") is not None else 4050)
+        tds = float(r.get("tds_voltage") or 0.0)
+        ai = float(r.get("edge_ai_score") or 0.0)
+        soil_pct = _soil_pct_calibrated(soil)
+
+        flows.append(flow)
+        soils_pct.append(soil_pct)
+        if tds > 0.05:
+            tds_vals.append(tds)
+            if tds < 1.8:
+                potable_tds += 1
+        ai_scores.append(ai)
+        if r.get("ai_anomaly_alert"):
+            anomaly_flags += 1
+
+        if rain < 200:
+            rain_counts["dry"] += 1
+        elif rain < 1100:
+            rain_counts["light"] += 1
+        elif rain < 2200:
+            rain_counts["heavy"] += 1
+        else:
+            rain_counts["torrential"] += 1
+
+        fill_pct: float | None = None
+        vol_mm3: float | None = None
+        if dist >= 0:
+            valid_dists.append(dist)
+            fill_pct = round(max(0.0, min(100.0, ((40.0 - dist) / 40.0) * 100.0)), 1)
+            vol_mm3 = round((fill_pct / 100.0) * 73.0, 2)
+            valid_fills.append(fill_pct)
+            if dist <= 12.0:
+                critical_breaches += 1
+            elif dist <= 22.0:
+                watch_zone += 1
+
+            if fill_pct < 40.0:
+                storage_counts["drought"] += 1
+            elif fill_pct < 65.0:
+                storage_counts["conservation"] += 1
+            elif fill_pct < 80.0:
+                storage_counts["optimal"] += 1
+            else:
+                storage_counts["flood"] += 1
+
+        enriched_records.append({
+            "telemetry_id": int(r["telemetry_id"]),
+            "recorded_at": r["recorded_at"].isoformat() if hasattr(r["recorded_at"], "isoformat") else str(r["recorded_at"]),
+            "fog_class_id": fc,
+            "distance_cm": round(dist, 2),
+            "fill_pct": fill_pct,
+            "volume_mm3": vol_mm3,
+            "flow_rate_l_min": round(flow, 2),
+            "rain_raw": rain,
+            "soil_raw": soil,
+            "soil_saturation_pct": soil_pct,
+            "tds_voltage": round(tds, 3),
+            "edge_ai_score": round(ai, 2),
+            "overflow_alert": bool(r.get("overflow_alert")),
+            "ai_anomaly_alert": bool(r.get("ai_anomaly_alert")),
+            "valve_opening_pct": int(r.get("valve_opening_pct") if r.get("valve_opening_pct") is not None else 20),
+        })
+
+    def _pct(c: int, denom: int) -> float:
+        return round((c / denom) * 100.0, 1) if denom > 0 else 0.0
+
+    clean_count = total - class_counts[3]
+    clean_rate = _pct(clean_count, total)
+    valid_n = len(valid_dists)
+    avg_dist = round(sum(valid_dists) / valid_n, 2) if valid_n else 0.0
+    min_dist = round(min(valid_dists), 2) if valid_n else 0.0
+    max_dist = round(max(valid_dists), 2) if valid_n else 0.0
+    avg_fill = round(sum(valid_fills) / valid_n, 1) if valid_n else 0.0
+    avg_vol = round((avg_fill / 100.0) * 73.0, 2)
+    avg_tds = round(sum(tds_vals) / len(tds_vals), 2) if tds_vals else 0.0
+    potable_pct = _pct(potable_tds, len(tds_vals))
+    peak_flow = round(max(flows), 2) if flows else 0.0
+    avg_flow = round(sum(flows) / total, 2)
+    avg_soil = round(sum(soils_pct) / total, 1)
+
+    # Expert Dam State Assessment
+    findings: list[str] = []
+    recs: list[str] = []
+    danger_pct = _pct(class_counts[2], total)
+    fault_pct = _pct(class_counts[3], total)
+
+    if critical_breaches > 0 or danger_pct >= 15.0:
+        verdict_status = "CRITICAL"
+        headline = f"Elevated Flood Exposure — {critical_breaches} critical crest breach readings recorded across {total} observations."
+    elif fault_pct >= 20.0 or avg_fill < 42.0 or class_counts[1] > 0:
+        verdict_status = "WATCH"
+        headline = f"Active Monitoring Required — mean storage at {avg_fill}% ({avg_vol}M m³) with {clean_rate}% clean instrument rate."
+    else:
+        verdict_status = "OPTIMAL"
+        headline = f"Stable Reservoir Regime — {avg_fill}% mean fill ({avg_vol} / 73M m³) and {clean_rate}% clean telemetry integrity."
+
+    findings.append(f"Crest clearance spanned {min_dist:.1f}–{max_dist:.1f} cm (mean {avg_dist:.1f} cm · {critical_breaches} critical <=12 cm, {watch_zone} watch 12–22 cm).")
+    findings.append(f"Instrument reliability: {clean_rate}% clean telemetry ({class_counts[3]} Class-3 fault packets isolated by Fog M6 Gatekeeper).")
+    findings.append(f"Water quality (TDS): {potable_pct}% potable grade (<1.8 V, mean {avg_tds:.2f} V) across {len(tds_vals)} valid probe samples.")
+    findings.append(f"Hydrological activity: peak outflow {peak_flow:.1f} L/min, mean embankment saturation {avg_soil:.0f}%, {total - rain_counts['dry']} wet-rain observations.")
+
+    if critical_breaches > 0:
+        recs.append("Review pre-release sluice thresholds ahead of winter storms to increase flood-attenuation headroom above 12 cm.")
+    if fault_pct >= 10.0:
+        recs.append("Schedule auscultation maintenance for sensors triggering Class-3 Open-Set OOD faults (echo alignment & probe shielding).")
+    if avg_fill < 50.0:
+        recs.append("Apply ONAGRI Water Stress Watch conservation — preserve SONEDE potable supply and throttle non-essential Lower Medjerda irrigation.")
+    if not recs:
+        recs.append("Maintain nominal conservation release schedule and routine DGBGTH daily observatory logging.")
+
+    return {
+        "station_id": station_id,
+        "range": range_key,
+        "db_connected": True,
+        "total_records": total,
+        "all_records_total": all_total,
+        "first_recorded_at": enriched_records[0]["recorded_at"],
+        "last_recorded_at": enriched_records[-1]["recorded_at"],
+        "span_hours": span_hours,
+        "actions_count": actions_count,
+        "alerts_count": alerts_count,
+        "clean_rate_pct": clean_rate,
+        "class_distribution": [
+            {"class_id": 0, "label": "Safe", "count": class_counts[0], "pct": _pct(class_counts[0], total)},
+            {"class_id": 1, "label": "Warning", "count": class_counts[1], "pct": _pct(class_counts[1], total)},
+            {"class_id": 2, "label": "Danger", "count": class_counts[2], "pct": _pct(class_counts[2], total)},
+            {"class_id": 3, "label": "Sensor Fault", "count": class_counts[3], "pct": _pct(class_counts[3], total)},
+        ],
+        "storage_distribution": [
+            {"regime": "drought", "label": "Drought Watch (<40%)", "count": storage_counts["drought"], "pct": _pct(storage_counts["drought"], valid_n)},
+            {"regime": "conservation", "label": "Conservation (40–65%)", "count": storage_counts["conservation"], "pct": _pct(storage_counts["conservation"], valid_n)},
+            {"regime": "optimal", "label": "Normal High (65–80%)", "count": storage_counts["optimal"], "pct": _pct(storage_counts["optimal"], valid_n)},
+            {"regime": "flood", "label": "Flood Zone (>=80%)", "count": storage_counts["flood"], "pct": _pct(storage_counts["flood"], valid_n)},
+        ],
+        "rainfall_distribution": [
+            {"regime": "dry", "label": "Dry Sky", "count": rain_counts["dry"], "pct": _pct(rain_counts["dry"], total)},
+            {"regime": "light", "label": "Light Rain", "count": rain_counts["light"], "pct": _pct(rain_counts["light"], total)},
+            {"regime": "heavy", "label": "Heavy Rain", "count": rain_counts["heavy"], "pct": _pct(rain_counts["heavy"], total)},
+            {"regime": "torrential", "label": "Torrential", "count": rain_counts["torrential"], "pct": _pct(rain_counts["torrential"], total)},
+        ],
+        "metrics_summary": {
+            "min_clearance_cm": min_dist,
+            "avg_clearance_cm": avg_dist,
+            "max_clearance_cm": max_dist,
+            "avg_fill_pct": avg_fill,
+            "avg_volume_mm3": avg_vol,
+            "peak_flow_l_min": peak_flow,
+            "avg_flow_l_min": avg_flow,
+            "avg_soil_saturation_pct": avg_soil,
+            "avg_tds_voltage": avg_tds,
+            "potable_tds_pct": potable_pct,
+            "critical_breach_count": critical_breaches,
+            "watch_zone_count": watch_zone,
+            "anomaly_flag_count": anomaly_flags,
+        },
+        "expert_verdict": {
+            "status": verdict_status,
+            "headline": headline,
+            "findings": findings,
+            "recommendations": recs,
+        },
+        "records": enriched_records,
+    }

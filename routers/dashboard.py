@@ -88,6 +88,7 @@ def dashboard_latest(
 
     d_lo, d_hi = forecaster.build_confidence_bands(dist_ai)
     state["horizon_steps"] = len(dist_ai)
+    state["forecast_step_interval_sec"] = int(state.get("forecast_step_interval_sec") or 3600)
     state["distance_lower"] = d_lo
     state["distance_upper"] = d_hi
     state["confidence_zones"] = forecaster.confidence_zones
@@ -236,6 +237,16 @@ def mark_all_events_read(station_id: str = DEFAULT_STATION_ID):
 @router.get("/telemetry/history")
 def telemetry_history(
     station_id: str = DEFAULT_STATION_ID,
-    limit: int = Query(default=48, ge=1, le=200),
+    limit: int = Query(default=48, ge=1, le=2000),
 ):
     return db.fetch_telemetry_history(station_id, limit=limit)
+
+
+@router.get("/analytics/history")
+def historical_analytics(
+    station_id: str = DEFAULT_STATION_ID,
+    range_key: str = Query(default="all", alias="range", pattern="^(24h|7d|30d|all)$"),
+    limit: int = Query(default=2000, ge=1, le=5000),
+):
+    """Expert historical dam analytics: full archived telemetry + safety/storage/rainfall distributions + verdict."""
+    return db.fetch_historical_analytics(station_id=station_id, range_key=range_key, limit=limit)

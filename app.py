@@ -16,7 +16,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="CIVILEA Cloud Forecaster & Dam Intelligence API",
-    version="3.3.0",
+    version="3.4.0",
     lifespan=lifespan,
 )
 
@@ -37,7 +37,7 @@ app.include_router(mcp.router)
 def home():
     return {
         "status": "CIVILEA Cloud Forecaster running",
-        "version": "3.3.0",
+        "version": "3.4.0",
         "horizon_steps": forecaster.horizon_steps,
         "forecaster_bundle": "v3.2-pickle-free-24step (Residual-XGB + DLinear + L1-Flow + SCS Weather Fusion)",
         "models_loaded": forecaster.loaded,

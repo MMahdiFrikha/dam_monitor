@@ -23,6 +23,12 @@ class TelemetryPayload(BaseModel):
     overflow_alert: bool = Field(default=False)
     ai_anomaly_alert: bool = Field(default=False)
     valve_opening_pct: int = Field(default=20, ge=0, le=100)
+    step_interval_sec: int = Field(
+        default=3600,
+        ge=10,
+        le=86400,
+        description="Uniform time-bucket cadence (seconds per step) of the 36-step Fog sequence (e.g. 60=1min bench, 3600=1h field)",
+    )
     weather_override: WeatherOverride | None = Field(
         default=None,
         description="Optional simulated weather for controlled fusion testing (never written to Supabase weather history)",

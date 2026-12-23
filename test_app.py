@@ -10,7 +10,7 @@ def test_home_endpoint():
     res = client.get("/")
     assert res.status_code == 200
     body = res.json()
-    assert body["version"] == "3.3.0"
+    assert body["version"] == "3.4.0"
     assert body["horizon_steps"] == 24
     assert body["mcp_capabilities"] == {"tools": 9, "resources": 3, "prompts": 3}
 
@@ -37,10 +37,15 @@ def test_v33_persistence_endpoints():
     r_all = client.post("/events/read-all?station_id=0")
     assert r_all.status_code == 200
 
-    # Real archive telemetry history endpoint
+    # Real archive telemetry history & expert historical analytics endpoints
     h_res = client.get("/telemetry/history?station_id=0&limit=24")
     assert h_res.status_code == 200
     assert "records" in h_res.json()
+
+    ha_res = client.get("/analytics/history?station_id=0&range=all")
+    assert ha_res.status_code == 200
+    ha_body = ha_res.json()
+    assert "records" in ha_body and "class_distribution" in ha_body and "expert_verdict" in ha_body
 
 
 def test_scs_weather_fusion_24_steps():

@@ -203,7 +203,8 @@ def _fill_and_volume(dist_cm: float) -> tuple[float, float]:
 
 
 def _soil_saturation(soil_raw: float) -> float:
-    return max(0.0, min(1.0, (3800.0 - soil_raw) / (3800.0 - 850.0)))
+    # Aligned with calibrated ESP32 capacitive soil range: 4050 = dry air (0%), 2250 or below = saturated (100%)
+    return max(0.0, min(1.0, (4050.0 - soil_raw) / (4050.0 - 2250.0)))
 
 
 def _resolve_weather_from_args(args: dict[str, Any]) -> dict[str, Any]:

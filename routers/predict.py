@@ -50,14 +50,20 @@ def predict_horizon(payload: TelemetryPayload):
         telemetry_id = db.insert_telemetry(
             payload, curr_distance, curr_flow_rate, curr_rain_raw, curr_soil_raw, curr_tds_voltage, curr_edge_ai_score
         )
+        if curr_distance < 0:
+            fault_msg = "Crest ultrasonic echo signal lost (-1.0 cm) — automatic flood forecast paused until inspected."
+        elif curr_tds_voltage <= 0.08:
+            fault_msg = "Water quality (TDS) probe disconnected (0.00 V) — automatic flood forecast paused until inspected."
+        else:
+            fault_msg = "Cross-sensor physics mismatch isolated (Open-Set OOD) — automatic flood forecast paused until instruments are verified."
         db.insert_notification(
             station_id=payload.station_id,
             telemetry_id=telemetry_id,
             fog_class_id=3,
             category="maintenance",
             severity=1,
-            message="Water level sensor fault detected — automatic flood forecast paused for safety until inspected.",
-            detail=f"Clearance reading {curr_distance:.1f} cm · Outflow {curr_flow_rate:.1f} L/min · Anomaly index {curr_edge_ai_score:.2f}",
+            message=fault_msg,
+            detail=f"Clearance reading {curr_distance:.1f} cm · Outflow {curr_flow_rate:.1f} L/min · Rain {curr_rain_raw} · Soil {curr_soil_raw} · TDS {curr_tds_voltage:.2f} V",
             is_read=False,
         )
         return {
@@ -91,6 +97,7 @@ def predict_horizon(payload: TelemetryPayload):
         preds["soil"],
         min_proj,
         breach_step,
+        step_interval_sec=payload.step_interval_sec,
     )
 
     weather = _resolve_weather_context(payload.weather_override)
@@ -133,6 +140,7 @@ def predict_horizon(payload: TelemetryPayload):
         "telemetry_id": telemetry_id,
         "forecast_id": forecast_id,
         "horizon_steps": preds["horizon_steps"],
+        "step_interval_sec": payload.step_interval_sec,
         "prediction_distance": preds["distance"],
         "distance_lower": preds["distance_lower"],
         "distance_upper": preds["distance_upper"],
