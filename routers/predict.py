@@ -50,6 +50,16 @@ def predict_horizon(payload: TelemetryPayload):
         telemetry_id = db.insert_telemetry(
             payload, curr_distance, curr_flow_rate, curr_rain_raw, curr_soil_raw, curr_tds_voltage, curr_edge_ai_score
         )
+        db.insert_notification(
+            station_id=payload.station_id,
+            telemetry_id=telemetry_id,
+            fog_class_id=3,
+            category="maintenance",
+            severity=1,
+            message="Water level sensor fault detected — automatic flood forecast paused for safety until inspected.",
+            detail=f"Clearance reading {curr_distance:.1f} cm · Outflow {curr_flow_rate:.1f} L/min · Anomaly index {curr_edge_ai_score:.2f}",
+            is_read=False,
+        )
         return {
             "status": "blocked_by_fault_gatekeeper",
             "telemetry_id": telemetry_id,
@@ -92,6 +102,31 @@ def predict_horizon(payload: TelemetryPayload):
         weather=weather,
         critical_clearance_cm=CRITICAL_CLEARANCE_CM,
         empirical_dist_mae=preds["empirical_dist_mae_cm"],
+    )
+
+    fused_breach = weather_fused.get("breach_step")
+    if payload.layer2_risk == 2 or payload.overflow_alert or fused_breach:
+        notif_cat, notif_sev = "alert", 2
+        notif_msg = (
+            f"Critical flood outlook — projected clearance reaches {weather_fused.get('min_projected_clearance_cm', min_proj):.1f} cm"
+            + (f" at {fused_breach}." if fused_breach else ".")
+        )
+    elif payload.layer2_risk == 1:
+        notif_cat, notif_sev = "telemetry", 1
+        notif_msg = f"Watch condition logged — clearance {curr_distance:.1f} cm, 24h projected min {min_proj:.1f} cm."
+    else:
+        notif_cat, notif_sev = "telemetry", 0
+        notif_msg = f"24-hour forecast updated — crest clearance steady at {curr_distance:.1f} cm (min {min_proj:.1f} cm)."
+
+    db.insert_notification(
+        station_id=payload.station_id,
+        telemetry_id=telemetry_id,
+        fog_class_id=payload.layer2_risk,
+        category=notif_cat,
+        severity=notif_sev,
+        message=notif_msg,
+        detail=f"Clearance {curr_distance:.1f} cm · Outflow {curr_flow_rate:.1f} L/min · 24h min {min_proj:.1f} cm",
+        is_read=False,
     )
 
     return {

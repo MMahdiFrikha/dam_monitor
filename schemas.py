@@ -56,6 +56,24 @@ class OperatorActionCreate(BaseModel):
     operator_note: str | None = None
 
 
+class OperatorActionStatusUpdate(BaseModel):
+    status: str = Field(..., pattern="^(pending|dispatched|completed|dismissed)$")
+    operator_note: str | None = Field(default=None, max_length=500)
+
+
+class StationConfigUpdate(BaseModel):
+    station_name: str | None = Field(default=None, min_length=3, max_length=120)
+    critical_clearance_cm: float | None = Field(default=None, ge=4.0, le=30.0)
+    warning_clearance_cm: float | None = Field(default=None, ge=8.0, le=38.0)
+    edge_anomaly_threshold: float | None = Field(default=None, ge=0.1, le=10.0)
+    heartbeat_sec: int | None = Field(default=None, ge=5, le=900)
+    auto_valve_on_class2: bool | None = None
+
+
+class NotificationReadUpdate(BaseModel):
+    is_read: bool = True
+
+
 class McpRequest(BaseModel):
     jsonrpc: str = "2.0"
     id: str | int | None = 1

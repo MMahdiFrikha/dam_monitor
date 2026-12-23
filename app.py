@@ -1,13 +1,23 @@
+from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from config import DATABASE_URL, REFERENCE_DAM_NAME
+import database as db
 from routers import dashboard, mcp, predict
 from services.forecaster import forecaster
 
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    db.ensure_schema()
+    yield
+
+
 app = FastAPI(
     title="CIVILEA Cloud Forecaster & Dam Intelligence API",
-    version="3.2.0",
+    version="3.3.0",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
@@ -27,7 +37,7 @@ app.include_router(mcp.router)
 def home():
     return {
         "status": "CIVILEA Cloud Forecaster running",
-        "version": "3.2.0",
+        "version": "3.3.0",
         "horizon_steps": forecaster.horizon_steps,
         "forecaster_bundle": "v3.2-pickle-free-24step (Residual-XGB + DLinear + L1-Flow + SCS Weather Fusion)",
         "models_loaded": forecaster.loaded,

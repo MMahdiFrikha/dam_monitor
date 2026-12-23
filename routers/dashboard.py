@@ -6,7 +6,13 @@ from fastapi import APIRouter, HTTPException, Query
 
 from config import BENI_MTIR_LAT, BENI_MTIR_LON, CRITICAL_CLEARANCE_CM, DEFAULT_STATION_ID
 import database as db
-from schemas import OperatorActionCreate, SensorCalibrationUpdate
+from schemas import (
+    NotificationReadUpdate,
+    OperatorActionCreate,
+    OperatorActionStatusUpdate,
+    SensorCalibrationUpdate,
+    StationConfigUpdate,
+)
 from services.forecaster import forecaster
 from services.weather import build_weather_override, fetch_open_meteo, fuse_weather_with_forecast
 
@@ -117,6 +123,33 @@ def refresh_weather(station_id: str = DEFAULT_STATION_ID):
     return weather
 
 
+@router.get("/station/{station_id}")
+def get_station(station_id: str):
+    row = db.get_station_config(station_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Station '{station_id}' not found.")
+    return row
+
+
+@router.patch("/station/{station_id}")
+def update_station(station_id: str, patch: StationConfigUpdate):
+    """Persist station alert thresholds and metadata to dim_station in Supabase."""
+    updates = patch.model_dump(exclude_none=True)
+    if not updates:
+        raise HTTPException(status_code=400, detail="No station configuration fields provided.")
+    try:
+        result = db.update_station_config(station_id, updates)
+        if result is None:
+            raise HTTPException(status_code=404, detail=f"Station '{station_id}' not found.")
+        return result
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err))
+    except HTTPException:
+        raise
+    except Exception as err:
+        raise HTTPException(status_code=500, detail=str(err))
+
+
 @router.get("/sensors")
 def list_sensors(station_id: str = DEFAULT_STATION_ID):
     return db.fetch_sensors(station_id)
@@ -133,10 +166,20 @@ def calibrate_sensor(sensor_id: str, patch: SensorCalibrationUpdate):
         if result is None:
             raise HTTPException(status_code=404, detail=f"Sensor '{sensor_id}' not found.")
         return result
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err))
     except HTTPException:
         raise
     except Exception as err:
         raise HTTPException(status_code=500, detail=str(err))
+
+
+@router.get("/actions")
+def list_operator_actions(
+    station_id: str = DEFAULT_STATION_ID,
+    limit: int = Query(default=25, ge=1, le=100),
+):
+    return db.fetch_operator_actions(station_id, limit=limit)
 
 
 @router.post("/actions")
@@ -145,3 +188,54 @@ def log_operator_action(action: OperatorActionCreate):
         return db.insert_operator_action(action)
     except Exception as err:
         raise HTTPException(status_code=500, detail=str(err))
+
+
+@router.patch("/actions/{action_id}")
+def update_operator_action(action_id: int, patch: OperatorActionStatusUpdate):
+    try:
+        result = db.update_operator_action_status(action_id, patch.status, patch.operator_note)
+        if result is None:
+            raise HTTPException(status_code=404, detail=f"Operator action #{action_id} not found.")
+        return result
+    except HTTPException:
+        raise
+    except Exception as err:
+        raise HTTPException(status_code=500, detail=str(err))
+
+
+@router.get("/events")
+def list_notifications(
+    station_id: str = DEFAULT_STATION_ID,
+    limit: int = Query(default=40, ge=1, le=100),
+):
+    return db.fetch_notifications(station_id, limit=limit)
+
+
+@router.patch("/events/{event_id}/read")
+def mark_event_read(event_id: int, body: NotificationReadUpdate | None = None):
+    is_read = body.is_read if body is not None else True
+    try:
+        result = db.mark_notification_read(event_id, is_read=is_read)
+        if result is None:
+            raise HTTPException(status_code=404, detail=f"Notification #{event_id} not found.")
+        return result
+    except HTTPException:
+        raise
+    except Exception as err:
+        raise HTTPException(status_code=500, detail=str(err))
+
+
+@router.post("/events/read-all")
+def mark_all_events_read(station_id: str = DEFAULT_STATION_ID):
+    try:
+        return db.mark_all_notifications_read(station_id)
+    except Exception as err:
+        raise HTTPException(status_code=500, detail=str(err))
+
+
+@router.get("/telemetry/history")
+def telemetry_history(
+    station_id: str = DEFAULT_STATION_ID,
+    limit: int = Query(default=48, ge=1, le=200),
+):
+    return db.fetch_telemetry_history(station_id, limit=limit)

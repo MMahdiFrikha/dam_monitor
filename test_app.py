@@ -10,9 +10,37 @@ def test_home_endpoint():
     res = client.get("/")
     assert res.status_code == 200
     body = res.json()
-    assert body["version"] == "3.2.0"
+    assert body["version"] == "3.3.0"
     assert body["horizon_steps"] == 24
     assert body["mcp_capabilities"] == {"tools": 9, "resources": 3, "prompts": 3}
+
+
+def test_v33_persistence_endpoints():
+    # Station config GET & PATCH (works with or without live DB)
+    s_res = client.get("/station/0")
+    assert s_res.status_code == 200
+    assert s_res.json()["station_id"] == "0"
+
+    p_res = client.patch("/station/0", json={"critical_clearance_cm": 12.0, "warning_clearance_cm": 22.0})
+    assert p_res.status_code == 200
+
+    # Actions list + status update endpoint
+    a_list = client.get("/actions?station_id=0&limit=10")
+    assert a_list.status_code == 200
+    assert "actions" in a_list.json()
+
+    # Events & read-all endpoints
+    e_list = client.get("/events?station_id=0&limit=20")
+    assert e_list.status_code == 200
+    assert "events" in e_list.json() and "unread_count" in e_list.json()
+
+    r_all = client.post("/events/read-all?station_id=0")
+    assert r_all.status_code == 200
+
+    # Real archive telemetry history endpoint
+    h_res = client.get("/telemetry/history?station_id=0&limit=24")
+    assert h_res.status_code == 200
+    assert "records" in h_res.json()
 
 
 def test_scs_weather_fusion_24_steps():
@@ -106,7 +134,8 @@ def test_mcp_v2_full_protocol():
 
 if __name__ == "__main__":
     test_home_endpoint()
+    test_v33_persistence_endpoints()
     test_scs_weather_fusion_24_steps()
     test_weather_preview_24_steps()
     test_mcp_v2_full_protocol()
-    print("ALL_BACKEND_V3_2_MCP_V2_TESTS_PASSED")
+    print("ALL_BACKEND_V3_3_MCP_V2_TESTS_PASSED")
