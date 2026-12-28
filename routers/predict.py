@@ -45,10 +45,14 @@ def predict_horizon(payload: TelemetryPayload):
     curr_tds_voltage = float(latest[4])
     curr_edge_ai_score = float(payload.edge_ai_score)
 
+    # Shared plain degenerate batch token linking multi-grain facts with zero fact-to-fact FKs
+    event_batch_id = db.make_event_batch_id(payload.station_id)
+
     # Layer 2 Fault Isolation: log Class 3 telemetry, skip Cloud forecasting
     if payload.layer2_risk == 3:
         telemetry_id = db.insert_telemetry(
-            payload, curr_distance, curr_flow_rate, curr_rain_raw, curr_soil_raw, curr_tds_voltage, curr_edge_ai_score
+            payload, curr_distance, curr_flow_rate, curr_rain_raw, curr_soil_raw, curr_tds_voltage, curr_edge_ai_score,
+            event_batch_id=event_batch_id,
         )
         if curr_distance < 0:
             fault_msg = "Crest ultrasonic echo signal lost (-1.0 cm) — automatic flood forecast paused until inspected."
@@ -58,7 +62,7 @@ def predict_horizon(payload: TelemetryPayload):
             fault_msg = "Cross-sensor physics mismatch isolated (Open-Set OOD) — automatic flood forecast paused until instruments are verified."
         db.insert_notification(
             station_id=payload.station_id,
-            telemetry_id=telemetry_id,
+            event_batch_id=event_batch_id,
             fog_class_id=3,
             category="maintenance",
             severity=1,
@@ -69,6 +73,7 @@ def predict_horizon(payload: TelemetryPayload):
         return {
             "status": "blocked_by_fault_gatekeeper",
             "telemetry_id": telemetry_id,
+            "event_batch_id": event_batch_id,
             "message": "Class 3 hardware fault isolated — Cloud forecast skipped.",
         }
 
@@ -86,10 +91,10 @@ def predict_horizon(payload: TelemetryPayload):
 
     # Persist PURE untouched Cloud v3.2 24-step AI prediction in Supabase (scientific ground truth)
     telemetry_id = db.insert_telemetry(
-        payload, curr_distance, curr_flow_rate, curr_rain_raw, curr_soil_raw, curr_tds_voltage, curr_edge_ai_score
+        payload, curr_distance, curr_flow_rate, curr_rain_raw, curr_soil_raw, curr_tds_voltage, curr_edge_ai_score,
+        event_batch_id=event_batch_id,
     )
     forecast_id = db.insert_forecast(
-        telemetry_id,
         payload.station_id,
         preds["dist_model_id"],
         preds["distance"],
@@ -98,6 +103,7 @@ def predict_horizon(payload: TelemetryPayload):
         min_proj,
         breach_step,
         step_interval_sec=payload.step_interval_sec,
+        event_batch_id=event_batch_id,
     )
 
     weather = _resolve_weather_context(payload.weather_override)
@@ -127,7 +133,7 @@ def predict_horizon(payload: TelemetryPayload):
 
     db.insert_notification(
         station_id=payload.station_id,
-        telemetry_id=telemetry_id,
+        event_batch_id=event_batch_id,
         fog_class_id=payload.layer2_risk,
         category=notif_cat,
         severity=notif_sev,
@@ -139,6 +145,7 @@ def predict_horizon(payload: TelemetryPayload):
     return {
         "telemetry_id": telemetry_id,
         "forecast_id": forecast_id,
+        "event_batch_id": event_batch_id,
         "horizon_steps": preds["horizon_steps"],
         "step_interval_sec": payload.step_interval_sec,
         "prediction_distance": preds["distance"],

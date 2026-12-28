@@ -246,7 +246,8 @@ def telemetry_history(
 def historical_analytics(
     station_id: str = DEFAULT_STATION_ID,
     range_key: str = Query(default="all", alias="range", pattern="^(24h|7d|30d|all)$"),
+    season: str | None = Query(default=None, pattern="^(Winter|Spring|Summer|Autumn)$"),
     limit: int = Query(default=2000, ge=1, le=5000),
 ):
-    """Expert historical dam analytics: full archived telemetry + safety/storage/rainfall distributions + verdict."""
-    return db.fetch_historical_analytics(station_id=station_id, range_key=range_key, limit=limit)
+    """Expert historical dam analytics: full archived telemetry + safety/storage/rainfall/seasonal distributions + verdict."""
+    return db.fetch_historical_analytics(station_id=station_id, range_key=range_key, limit=limit, season=season)

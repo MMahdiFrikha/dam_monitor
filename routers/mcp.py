@@ -8,8 +8,9 @@ import numpy as np
 
 from config import BENI_MTIR_LAT, BENI_MTIR_LON, CRITICAL_CLEARANCE_CM, DEFAULT_STATION_ID, WARNING_CLEARANCE_CM
 import database as db
-from schemas import McpRequest
+from schemas import McpChatRequest, McpRequest
 from services.forecaster import forecaster
+from services.gemini_assistant import ask_gemini_with_mcp
 from services.weather import build_weather_override, fetch_open_meteo, fuse_weather_with_forecast
 
 router = APIRouter(tags=["MCP Server"])
@@ -685,99 +686,133 @@ def mcp_handler(req: McpRequest):
     if req.method == "tools/call":
         tool_name = req.params.get("name")
         args = req.params.get("arguments", {}) or {}
-        station_id = str(args.get("station_id", DEFAULT_STATION_ID))
-
-        if tool_name == "get_dam_status":
-            state = db.get_latest_dashboard_state(station_id)
-            weather = fetch_open_meteo(BENI_MTIR_LAT, BENI_MTIR_LON)
-            dist = float(state.get("distance_cm") or 28.0)
-            fill_pct, vol_mm3 = _fill_and_volume(dist)
-            fused = fuse_weather_with_forecast(
-                dist_ai=_as_float_list(state.get("prediction_distance")),
-                flow_ai=_as_float_list(state.get("prediction_flow_rate")),
-                soil_ai=_as_float_list(state.get("prediction_soil_raw")),
-                current_soil_raw=float(state.get("soil_raw") if state.get("soil_raw") is not None else 2550.0),
-                weather=weather,
-                critical_clearance_cm=float(state.get("critical_clearance_cm") or CRITICAL_CLEARANCE_CM),
-                empirical_dist_mae=forecaster.empirical_dist_mae,
-            )
-            result = {
-                **state,
-                "fill_pct": fill_pct,
-                "beni_mtir_equivalent_mm3": vol_mm3,
-                "weather_summary": weather,
-                "weather_fused_forecast": fused,
-            }
-        elif tool_name == "get_beni_mtir_weather":
-            result = _resolve_weather_from_args(args)
-        elif tool_name == "get_sensor_health":
-            result = db.fetch_sensors(station_id)
-        elif tool_name == "assess_internal_erosion_piping":
-            state = db.get_latest_dashboard_state(station_id)
-            result = _compute_piping_assessment(state)
-        elif tool_name == "check_rapid_drawdown_stability":
-            state = db.get_latest_dashboard_state(station_id)
-            target_v = int(args.get("target_valve_pct", 75))
-            dur = float(args.get("duration_hours", 6.0))
-            result = _compute_rapid_drawdown(state, target_valve_pct=target_v, duration_hours=dur)
-        elif tool_name == "evaluate_eap_emergency_level":
-            state = db.get_latest_dashboard_state(station_id)
-            weather = _resolve_weather_from_args(args)
-            result = _compute_eap_level(state, weather)
-        elif tool_name == "evaluate_drought_water_allocation":
-            state = db.get_latest_dashboard_state(station_id)
-            weather = fetch_open_meteo(BENI_MTIR_LAT, BENI_MTIR_LON)
-            month_arg = int(args["month"]) if args.get("month") is not None else None
-            result = _compute_drought_allocation(state, weather, month=month_arg)
-        elif tool_name == "simulate_what_if_scenario":
-            state = db.get_latest_dashboard_state(station_id)
-            result = _simulate_what_if(state, args)
-        elif tool_name == "recommend_sluice_action":
-            state = db.get_latest_dashboard_state(station_id)
-            weather = _resolve_weather_from_args(args)
-            eap = _compute_eap_level(state, weather)
-            drought = _compute_drought_allocation(state, weather)
-            dist = float(state.get("distance_cm") or 28.0)
-
-            if eap["eap_level"] >= 3:
-                valve, urgency = 80, "EAP_LEVEL_3_CRITICAL"
-            elif eap["eap_level"] == 2:
-                valve, urgency = 65, "EAP_LEVEL_2_PROACTIVE_RELEASE"
-            elif eap["eap_level"] == 1:
-                valve, urgency = 45, "EAP_LEVEL_1_VIGILANCE"
-            elif drought["onagri_stress_tier"] in ("ONAGRI_WATER_STRESS_WATCH", "SEVERE_DROUGHT_RATIONING"):
-                valve, urgency = 10, "DROUGHT_CONSERVATION"
-            else:
-                valve, urgency = 20, "NOMINAL"
-
-            drawdown = _compute_rapid_drawdown(state, target_valve_pct=valve)
-            result = {
-                "station_id": station_id,
-                "urgency": urgency,
-                "eap_level": eap["eap_level"],
-                "recommended_valve_pct": valve,
-                "rationale": f"{eap['eap_label']} (dist={dist} cm, fused_min={eap['weather_fused_min_clearance_cm']} cm, breach={eap['weather_fused_breach_step']}, ONAGRI={drought['onagri_stress_tier']}). {drawdown['engineering_advice']}",
-                "ramping_schedule": drawdown["ramping_schedule"],
-                "medjerda_cascade_directive": eap["medjerda_cascade_directive"],
-                "mandatory_notifications": eap["mandatory_notifications"],
-                "piping_risk_level": eap["piping_risk_level"],
-                "rule_curve_status": drought["onagri_stress_tier"],
-            }
-        else:
+        try:
+            result = _execute_mcp_tool(str(tool_name), args)
+        except KeyError:
             return {
                 "jsonrpc": "2.0",
                 "id": req.id,
                 "error": {"code": -32601, "message": f"Unknown tool: {tool_name}"},
             }
-
         return {
             "jsonrpc": "2.0",
             "id": req.id,
             "result": {"content": [{"type": "text", "text": json.dumps(result, default=str)}]},
         }
 
+    # --- EXTERNAL GEMINI LLM GROUNDED ON MCP TOOLS ---
+    if req.method == "assistant/ask":
+        question = str(req.params.get("question", "")).strip()
+        if not question:
+            return {"jsonrpc": "2.0", "id": req.id, "error": {"code": -32602, "message": "Missing question parameter"}}
+        station_id = str(req.params.get("station_id", DEFAULT_STATION_ID))
+        prev_id = req.params.get("previous_interaction_id")
+        chat_res = ask_gemini_with_mcp(
+            question=question,
+            mcp_tools=MCP_TOOLS,
+            tool_executor=_execute_mcp_tool,
+            station_id=station_id,
+            previous_interaction_id=str(prev_id) if prev_id else None,
+        )
+        return {"jsonrpc": "2.0", "id": req.id, "result": chat_res}
+
     return {
         "jsonrpc": "2.0",
         "id": req.id,
         "error": {"code": -32601, "message": f"Unsupported method: {req.method}"},
     }
+
+
+def _execute_mcp_tool(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+    """Deterministic single-source executor shared by JSON-RPC tools/call and Gemini LLM tool loop."""
+    station_id = str(args.get("station_id", DEFAULT_STATION_ID))
+
+    if tool_name == "get_dam_status":
+        state = db.get_latest_dashboard_state(station_id)
+        weather = fetch_open_meteo(BENI_MTIR_LAT, BENI_MTIR_LON)
+        dist = float(state.get("distance_cm") or 28.0)
+        fill_pct, vol_mm3 = _fill_and_volume(dist)
+        fused = fuse_weather_with_forecast(
+            dist_ai=_as_float_list(state.get("prediction_distance")),
+            flow_ai=_as_float_list(state.get("prediction_flow_rate")),
+            soil_ai=_as_float_list(state.get("prediction_soil_raw")),
+            current_soil_raw=float(state.get("soil_raw") if state.get("soil_raw") is not None else 2550.0),
+            weather=weather,
+            critical_clearance_cm=float(state.get("critical_clearance_cm") or CRITICAL_CLEARANCE_CM),
+            empirical_dist_mae=forecaster.empirical_dist_mae,
+        )
+        return {
+            **state,
+            "fill_pct": fill_pct,
+            "beni_mtir_equivalent_mm3": vol_mm3,
+            "weather_summary": weather,
+            "weather_fused_forecast": fused,
+        }
+    if tool_name == "get_beni_mtir_weather":
+        return _resolve_weather_from_args(args)
+    if tool_name == "get_sensor_health":
+        return db.fetch_sensors(station_id)
+    if tool_name == "assess_internal_erosion_piping":
+        state = db.get_latest_dashboard_state(station_id)
+        return _compute_piping_assessment(state)
+    if tool_name == "check_rapid_drawdown_stability":
+        state = db.get_latest_dashboard_state(station_id)
+        target_v = int(args.get("target_valve_pct", 75))
+        dur = float(args.get("duration_hours", 6.0))
+        return _compute_rapid_drawdown(state, target_valve_pct=target_v, duration_hours=dur)
+    if tool_name == "evaluate_eap_emergency_level":
+        state = db.get_latest_dashboard_state(station_id)
+        weather = _resolve_weather_from_args(args)
+        return _compute_eap_level(state, weather)
+    if tool_name == "evaluate_drought_water_allocation":
+        state = db.get_latest_dashboard_state(station_id)
+        weather = fetch_open_meteo(BENI_MTIR_LAT, BENI_MTIR_LON)
+        month_arg = int(args["month"]) if args.get("month") is not None else None
+        return _compute_drought_allocation(state, weather, month=month_arg)
+    if tool_name == "simulate_what_if_scenario":
+        state = db.get_latest_dashboard_state(station_id)
+        return _simulate_what_if(state, args)
+    if tool_name == "recommend_sluice_action":
+        state = db.get_latest_dashboard_state(station_id)
+        weather = _resolve_weather_from_args(args)
+        eap = _compute_eap_level(state, weather)
+        drought = _compute_drought_allocation(state, weather)
+        dist = float(state.get("distance_cm") or 28.0)
+
+        if eap["eap_level"] >= 3:
+            valve, urgency = 80, "EAP_LEVEL_3_CRITICAL"
+        elif eap["eap_level"] == 2:
+            valve, urgency = 65, "EAP_LEVEL_2_PROACTIVE_RELEASE"
+        elif eap["eap_level"] == 1:
+            valve, urgency = 45, "EAP_LEVEL_1_VIGILANCE"
+        elif drought["onagri_stress_tier"] in ("ONAGRI_WATER_STRESS_WATCH", "SEVERE_DROUGHT_RATIONING"):
+            valve, urgency = 10, "DROUGHT_CONSERVATION"
+        else:
+            valve, urgency = 20, "NOMINAL"
+
+        drawdown = _compute_rapid_drawdown(state, target_valve_pct=valve)
+        return {
+            "station_id": station_id,
+            "urgency": urgency,
+            "eap_level": eap["eap_level"],
+            "recommended_valve_pct": valve,
+            "rationale": f"{eap['eap_label']} (dist={dist} cm, fused_min={eap['weather_fused_min_clearance_cm']} cm, breach={eap['weather_fused_breach_step']}, ONAGRI={drought['onagri_stress_tier']}). {drawdown['engineering_advice']}",
+            "ramping_schedule": drawdown["ramping_schedule"],
+            "medjerda_cascade_directive": eap["medjerda_cascade_directive"],
+            "mandatory_notifications": eap["mandatory_notifications"],
+            "piping_risk_level": eap["piping_risk_level"],
+            "rule_curve_status": drought["onagri_stress_tier"],
+        }
+    raise KeyError(tool_name)
+
+
+@router.post("/mcp/chat")
+def mcp_gemini_chat(req: McpChatRequest):
+    """Natural-language operator Q&A powered by Gemini LLM strictly grounded on CIVILEA's 9 MCP tools."""
+    return ask_gemini_with_mcp(
+        question=req.question,
+        mcp_tools=MCP_TOOLS,
+        tool_executor=_execute_mcp_tool,
+        station_id=req.station_id,
+        previous_interaction_id=req.previous_interaction_id,
+    )

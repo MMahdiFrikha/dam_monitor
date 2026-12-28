@@ -137,10 +137,48 @@ def test_mcp_v2_full_protocol():
         assert isinstance(parsed, dict) and len(parsed) > 2, tool_name
 
 
+def test_constellation_schema_and_gemini_mcp_chat():
+    import database as db
+    from datetime import datetime, timezone
+
+    # 1. Conformed dim_time attributes (Mediterranean winter wet vs summer dry)
+    w = db.compute_dim_time_fields(datetime(2026, 1, 15, 14, 30, tzinfo=timezone.utc))
+    assert w["time_id"] == 202601151430 and w["season"] == "Winter" and w["is_wet_season"] is True
+    s = db.compute_dim_time_fields(datetime(2026, 7, 20, 9, 5, tzinfo=timezone.utc))
+    assert s["time_id"] == 202607200905 and s["season"] == "Summer" and s["is_wet_season"] is False
+
+    # 2. Plain degenerate event_batch_id (no fact-to-fact FK dependency)
+    b1, b2 = db.make_event_batch_id("0"), db.make_event_batch_id("0")
+    assert b1.startswith("b-0-") and b1 != b2
+
+    # 3. Seasonal filter on /analytics/history
+    ha = client.get("/analytics/history?station_id=0&range=all&season=Winter")
+    assert ha.status_code == 200
+    assert ha.json()["season_filter"] == "Winter"
+    assert "seasonal_distribution" in ha.json()
+
+    # 4. External Gemini LLM + MCP grounded chat endpoint (/mcp/chat & JSON-RPC assistant/ask)
+    chat = client.post("/mcp/chat", json={"question": "Check internal erosion piping risk", "station_id": "0"})
+    assert chat.status_code == 200
+    cbody = chat.json()
+    assert cbody["grounded"] is True
+    assert "assess_internal_erosion_piping" in cbody["tools_called"]
+    assert len(cbody["answer"]) > 10
+
+    rpc_ask = client.post(
+        "/mcp",
+        json={"jsonrpc": "2.0", "id": 99, "method": "assistant/ask", "params": {"question": "What if a 60 mm storm hits with 65% gate opening?", "station_id": "0"}},
+    )
+    assert rpc_ask.status_code == 200
+    rbody = rpc_ask.json()["result"]
+    assert rbody["grounded"] is True and "simulate_what_if_scenario" in rbody["tools_called"]
+
+
 if __name__ == "__main__":
     test_home_endpoint()
     test_v33_persistence_endpoints()
     test_scs_weather_fusion_24_steps()
     test_weather_preview_24_steps()
     test_mcp_v2_full_protocol()
-    print("ALL_BACKEND_V3_3_MCP_V2_TESTS_PASSED")
+    test_constellation_schema_and_gemini_mcp_chat()
+    print("ALL_BACKEND_V3_4_CONSTELLATION_GEMINI_MCP_TESTS_PASSED")

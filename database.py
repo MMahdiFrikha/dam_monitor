@@ -1,12 +1,68 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 from typing import Any
+from uuid import uuid4
 import psycopg2
 from psycopg2.extras import RealDictCursor
 
 from config import DATABASE_URL, DEFAULT_STATION_ID, REFERENCE_DAM_NAME
 from schemas import OperatorActionCreate, TelemetryPayload
+
+MEDITERRANEAN_SEASONS = {
+    12: "Winter", 1: "Winter", 2: "Winter",
+    3: "Spring", 4: "Spring", 5: "Spring",
+    6: "Summer", 7: "Summer", 8: "Summer",
+    9: "Autumn", 10: "Autumn", 11: "Autumn",
+}
+
+
+def make_event_batch_id(station_id: str = DEFAULT_STATION_ID) -> str:
+    """Create a plain degenerate batch token correlating multi-grain facts without fact-to-fact FKs."""
+    return f"b-{station_id}-{uuid4().hex[:12]}"
+
+
+def compute_dim_time_fields(dt: datetime | None = None) -> dict[str, Any]:
+    """Derive conformed dim_time attributes (UTC minute grain + Mediterranean wet/dry season)."""
+    now_utc = (dt or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(second=0, microsecond=0)
+    month = now_utc.month
+    return {
+        "time_id": int(now_utc.strftime("%Y%m%d%H%M")),
+        "full_timestamp": now_utc,
+        "date_day": now_utc.date(),
+        "year": now_utc.year,
+        "month": month,
+        "day": now_utc.day,
+        "hour": now_utc.hour,
+        "season": MEDITERRANEAN_SEASONS[month],
+        "is_wet_season": month in (10, 11, 12, 1, 2, 3, 4),
+    }
+
+
+def upsert_dim_time(cur, dt: datetime | None = None) -> int:
+    """Idempotently upsert the UTC minute bucket into dim_time and return its conformed time_id."""
+    tf = compute_dim_time_fields(dt)
+    cur.execute(
+        """
+        INSERT INTO dim_time (
+            time_id, full_timestamp, date_day, year, month, day, hour, season, is_wet_season
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (time_id) DO NOTHING;
+        """,
+        (
+            tf["time_id"],
+            tf["full_timestamp"],
+            tf["date_day"],
+            tf["year"],
+            tf["month"],
+            tf["day"],
+            tf["hour"],
+            tf["season"],
+            tf["is_wet_season"],
+        ),
+    )
+    return tf["time_id"]
 
 ALLOWED_SENSOR_FIELDS = {
     "cal_scale_m",
@@ -82,20 +138,92 @@ def _format_telemetry_event(row: dict[str, Any]) -> tuple[str, int, str, str]:
 
 
 def ensure_schema() -> bool:
-    """Idempotently ensure fact_notifications table and upgraded v_dashboard_latest view exist."""
+    """Idempotently ensure textbook BI Constellation Schema (dim_time, SCD2 dim_sensor,
+    zero fact-to-fact FKs, event_batch_id, and upgraded views) exist on Supabase."""
     conn = get_db_connection()
     if not conn:
         return False
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            # 1. Conformed dim_time dimension with Mediterranean season index
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS dim_time (
+                    time_id         BIGINT PRIMARY KEY,
+                    full_timestamp  TIMESTAMPTZ UNIQUE NOT NULL,
+                    date_day        DATE NOT NULL,
+                    year            SMALLINT NOT NULL,
+                    month           SMALLINT NOT NULL CHECK (month BETWEEN 1 AND 12),
+                    day             SMALLINT NOT NULL CHECK (day BETWEEN 1 AND 31),
+                    hour            SMALLINT NOT NULL CHECK (hour BETWEEN 0 AND 23),
+                    season          TEXT NOT NULL CHECK (season IN ('Winter', 'Spring', 'Summer', 'Autumn')),
+                    is_wet_season   BOOLEAN NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_dim_time_season_month_year
+                    ON dim_time (season, month, year);
+                """
+            )
+
+            # 2. SCD Type 2 columns & surrogate PK migration on dim_sensor (non-destructive)
+            cur.execute(
+                """
+                ALTER TABLE dim_sensor ADD COLUMN IF NOT EXISTS sensor_sk  BIGSERIAL;
+                ALTER TABLE dim_sensor ADD COLUMN IF NOT EXISTS valid_from TIMESTAMPTZ NOT NULL DEFAULT NOW();
+                ALTER TABLE dim_sensor ADD COLUMN IF NOT EXISTS valid_to   TIMESTAMPTZ;
+                ALTER TABLE dim_sensor ADD COLUMN IF NOT EXISTS is_current BOOLEAN NOT NULL DEFAULT TRUE;
+                UPDATE dim_sensor
+                SET valid_from = LEAST(valid_from, '2020-01-01 00:00:00+00'::TIMESTAMPTZ)
+                WHERE valid_to IS NULL AND is_current = TRUE;
+                """
+            )
+            cur.execute(
+                """
+                DO $$
+                DECLARE r RECORD;
+                BEGIN
+                    FOR r IN (
+                        SELECT conname
+                        FROM pg_constraint
+                        WHERE conrelid = 'fact_operator_actions'::regclass
+                          AND contype = 'f'
+                          AND confrelid = 'dim_sensor'::regclass
+                    ) LOOP
+                        EXECUTE format('ALTER TABLE fact_operator_actions DROP CONSTRAINT IF EXISTS %I', r.conname);
+                    END LOOP;
+
+                    IF EXISTS (
+                        SELECT 1
+                        FROM pg_index i
+                        JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
+                        WHERE i.indrelid = 'dim_sensor'::regclass
+                          AND i.indisprimary
+                          AND a.attname = 'sensor_id'
+                    ) THEN
+                        ALTER TABLE dim_sensor DROP CONSTRAINT IF EXISTS dim_sensor_pkey;
+                        ALTER TABLE dim_sensor ADD PRIMARY KEY (sensor_sk);
+                    END IF;
+                END;
+                $$;
+                """
+            )
+            cur.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS uq_dim_sensor_current_id
+                    ON dim_sensor (sensor_id) WHERE is_current = TRUE;
+                CREATE INDEX IF NOT EXISTS idx_dim_sensor_scd2_lookup
+                    ON dim_sensor (station_id, sensor_type, valid_from, valid_to);
+                """
+            )
+
+            # 3. Fact notifications (no fact-to-fact FKs)
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS fact_notifications (
                     event_id        BIGSERIAL PRIMARY KEY,
                     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                     station_id      TEXT NOT NULL REFERENCES dim_station(station_id) ON DELETE CASCADE,
-                    telemetry_id    BIGINT REFERENCES fact_telemetry(telemetry_id) ON DELETE SET NULL,
-                    action_id       BIGINT REFERENCES fact_operator_actions(action_id) ON DELETE SET NULL,
+                    time_id         BIGINT REFERENCES dim_time(time_id),
+                    event_batch_id  TEXT,
                     fog_class_id    SMALLINT NOT NULL DEFAULT 0 REFERENCES dim_risk_class(fog_class_id),
                     category        TEXT NOT NULL DEFAULT 'telemetry'
                                     CHECK (category IN ('telemetry', 'alert', 'maintenance', 'action', 'config')),
@@ -113,10 +241,44 @@ def ensure_schema() -> bool:
                     ON fact_notifications (station_id, created_at DESC);
                 """
             )
+
+            # 4. Add conformed time_id & degenerate event_batch_id across all 5 fact tables
+            for tbl in (
+                "fact_telemetry",
+                "fact_forecasts",
+                "fact_weather_context",
+                "fact_operator_actions",
+                "fact_notifications",
+            ):
+                cur.execute(f"ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS time_id BIGINT REFERENCES dim_time(time_id);")
+                cur.execute(f"ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS event_batch_id TEXT;")
+
             cur.execute(
                 """
                 ALTER TABLE fact_forecasts
                     ADD COLUMN IF NOT EXISTS step_interval_sec INTEGER NOT NULL DEFAULT 3600;
+                """
+            )
+
+            # 5. Drop any legacy fact-to-fact foreign keys safely
+            cur.execute(
+                """
+                DO $$
+                DECLARE r RECORD;
+                BEGIN
+                    FOR r IN (
+                        SELECT c.conname, c.conrelid::regclass AS src_tbl
+                        FROM pg_constraint c
+                        JOIN pg_class src ON src.oid = c.conrelid
+                        JOIN pg_class dst ON dst.oid = c.confrelid
+                        WHERE c.contype = 'f'
+                          AND src.relname LIKE 'fact_%'
+                          AND dst.relname LIKE 'fact_%'
+                    ) LOOP
+                        EXECUTE format('ALTER TABLE %s DROP CONSTRAINT IF EXISTS %I', r.src_tbl, r.conname);
+                    END LOOP;
+                END;
+                $$;
                 """
             )
             conn.commit()
@@ -159,7 +321,11 @@ def ensure_schema() -> bool:
                         s.heartbeat_sec,
                         s.auto_valve_on_class2,
                         t.ai_anomaly_alert,
-                        COALESCE(f.step_interval_sec, 3600) AS forecast_step_interval_sec
+                        COALESCE(f.step_interval_sec, 3600) AS forecast_step_interval_sec,
+                        t.time_id,
+                        dt.season,
+                        dt.is_wet_season,
+                        t.event_batch_id
                     FROM dim_station s
                     LEFT JOIN LATERAL (
                         SELECT * FROM fact_telemetry ft
@@ -167,6 +333,7 @@ def ensure_schema() -> bool:
                         ORDER BY ft.recorded_at DESC
                         LIMIT 1
                     ) t ON TRUE
+                    LEFT JOIN dim_time dt ON dt.time_id = t.time_id
                     LEFT JOIN LATERAL (
                         SELECT * FROM fact_forecasts ff
                         WHERE ff.station_id = s.station_id
@@ -186,13 +353,70 @@ def ensure_schema() -> bool:
                 print(f"[DB] v_dashboard_latest upgrade skipped: {view_err}")
                 conn.rollback()
 
+            # Upgrade v_calibrated_telemetry (point-in-time SCD2 calibration + dim_time; append new cols at end)
+            try:
+                cur.execute(
+                    """
+                    CREATE OR REPLACE VIEW v_calibrated_telemetry AS
+                    SELECT
+                        t.telemetry_id,
+                        t.recorded_at,
+                        t.station_id,
+                        t.fog_class_id,
+                        r.code AS fog_class_code,
+                        ROUND((t.distance_cm * COALESCE(su.cal_scale_m, 1.0) / 2.0 + COALESCE(su.cal_offset_b, 0.0) - COALESCE(su.drift_offset, 0.0))::numeric, 2) AS calibrated_distance_cm,
+                        ROUND((t.flow_rate_l_min * COALESCE(sf.cal_scale_m, 1.0) + COALESCE(sf.cal_offset_b, 0.0) - COALESCE(sf.drift_offset, 0.0))::numeric, 2) AS calibrated_flow_l_min,
+                        t.rain_raw,
+                        t.soil_raw,
+                        ROUND((t.tds_voltage * COALESCE(st.cal_scale_m, 1.0) + COALESCE(st.cal_offset_b, 0.0) - COALESCE(st.drift_offset, 0.0))::numeric, 3) AS calibrated_tds_v,
+                        t.edge_ai_score,
+                        t.overflow_alert,
+                        t.ai_anomaly_alert,
+                        t.valve_opening_pct,
+                        t.time_id,
+                        dt.season,
+                        dt.year,
+                        dt.month,
+                        dt.is_wet_season,
+                        t.event_batch_id
+                    FROM fact_telemetry t
+                    JOIN dim_risk_class r ON r.fog_class_id = t.fog_class_id
+                    LEFT JOIN dim_time dt ON dt.time_id = t.time_id
+                    LEFT JOIN LATERAL (
+                        SELECT cal_scale_m, cal_offset_b, drift_offset FROM dim_sensor s
+                        WHERE s.station_id = t.station_id AND s.sensor_type = 'ultrasonic'
+                          AND t.recorded_at >= s.valid_from
+                          AND t.recorded_at < COALESCE(s.valid_to, 'infinity'::timestamptz)
+                        ORDER BY s.valid_from DESC LIMIT 1
+                    ) su ON TRUE
+                    LEFT JOIN LATERAL (
+                        SELECT cal_scale_m, cal_offset_b, drift_offset FROM dim_sensor s
+                        WHERE s.station_id = t.station_id AND s.sensor_type = 'flow'
+                          AND t.recorded_at >= s.valid_from
+                          AND t.recorded_at < COALESCE(s.valid_to, 'infinity'::timestamptz)
+                        ORDER BY s.valid_from DESC LIMIT 1
+                    ) sf ON TRUE
+                    LEFT JOIN LATERAL (
+                        SELECT cal_scale_m, cal_offset_b, drift_offset FROM dim_sensor s
+                        WHERE s.station_id = t.station_id AND s.sensor_type = 'tds'
+                          AND t.recorded_at >= s.valid_from
+                          AND t.recorded_at < COALESCE(s.valid_to, 'infinity'::timestamptz)
+                        ORDER BY s.valid_from DESC LIMIT 1
+                    ) st ON TRUE;
+                    """
+                )
+                conn.commit()
+            except Exception as cal_view_err:
+                print(f"[DB] v_calibrated_telemetry upgrade skipped: {cal_view_err}")
+                conn.rollback()
+
             # Seed initial real notification rows from existing fact_telemetry ONLY when table is empty
             cur.execute("SELECT COUNT(*) AS cnt FROM fact_notifications;")
             cnt = int(cur.fetchone()["cnt"])
             if cnt == 0:
                 cur.execute(
                     """
-                    SELECT telemetry_id, recorded_at, station_id, fog_class_id,
+                    SELECT telemetry_id, recorded_at, time_id, event_batch_id, station_id, fog_class_id,
                            distance_cm, flow_rate_l_min, edge_ai_score, overflow_alert
                     FROM fact_telemetry
                     ORDER BY recorded_at DESC
@@ -203,17 +427,19 @@ def ensure_schema() -> bool:
                 for idx, row in enumerate(recent_rows):
                     cat, sev, msg, detail = _format_telemetry_event(dict(row))
                     is_read = idx >= 2
+                    tid_time = row.get("time_id") or upsert_dim_time(cur, row.get("recorded_at"))
                     cur.execute(
                         """
                         INSERT INTO fact_notifications (
-                            created_at, station_id, telemetry_id, fog_class_id,
+                            created_at, station_id, time_id, event_batch_id, fog_class_id,
                             category, severity, message, detail, is_read, read_at
-                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, CASE WHEN %s THEN NOW() ELSE NULL END);
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CASE WHEN %s THEN NOW() ELSE NULL END);
                         """,
                         (
                             row["recorded_at"],
                             row["station_id"],
-                            row["telemetry_id"],
+                            tid_time,
+                            row.get("event_batch_id"),
                             int(row["fog_class_id"]),
                             cat,
                             sev,
@@ -224,7 +450,7 @@ def ensure_schema() -> bool:
                         ),
                     )
         conn.commit()
-        print("[DB] Schema verified (fact_notifications + v_dashboard_latest).")
+        print("[DB] Constellation Schema verified (dim_time + SCD2 dim_sensor + zero fact-to-fact FKs).")
         return True
     except Exception as err:
         print(f"[DB] ensure_schema error: {err}")
@@ -242,23 +468,28 @@ def insert_telemetry(
     soil: int,
     tds: float,
     edge_score: float,
+    event_batch_id: str | None = None,
 ) -> int | None:
     conn = get_db_connection()
     if not conn:
         return None
     try:
         with conn.cursor() as cur:
+            time_id = upsert_dim_time(cur)
+            batch_id = event_batch_id or make_event_batch_id(payload.station_id)
             cur.execute(
                 """
                 INSERT INTO fact_telemetry (
-                    station_id, fog_class_id, distance_cm, flow_rate_l_min,
+                    station_id, time_id, event_batch_id, fog_class_id, distance_cm, flow_rate_l_min,
                     rain_raw, soil_raw, tds_voltage, edge_ai_score,
                     overflow_alert, ai_anomaly_alert, valve_opening_pct, synced_to_cloud
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, TRUE)
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, TRUE)
                 RETURNING telemetry_id;
                 """,
                 (
                     payload.station_id,
+                    time_id,
+                    batch_id,
                     payload.layer2_risk,
                     distance,
                     flow,
@@ -283,7 +514,6 @@ def insert_telemetry(
 
 
 def insert_forecast(
-    telemetry_id: int | None,
     station_id: str,
     dist_model_id: str,
     dist_horizon: list[float],
@@ -292,24 +522,28 @@ def insert_forecast(
     min_proj: float,
     breach_step: str | None,
     step_interval_sec: int = 3600,
+    event_batch_id: str | None = None,
 ) -> int | None:
     conn = get_db_connection()
     if not conn:
         return None
     try:
         with conn.cursor() as cur:
+            time_id = upsert_dim_time(cur)
+            batch_id = event_batch_id or make_event_batch_id(station_id)
             cur.execute(
                 """
                 INSERT INTO fact_forecasts (
-                    telemetry_id, station_id, distance_model_id, flow_model_id, soil_model_id,
+                    station_id, time_id, event_batch_id, distance_model_id, flow_model_id, soil_model_id,
                     horizon_steps, prediction_distance, prediction_flow_rate, prediction_soil_raw,
                     min_projected_clearance_cm, breach_step, step_interval_sec
-                ) VALUES (%s, %s, %s, 'cloud-lgb-flow', 'cloud-xgb-soil', %s, %s, %s, %s, %s, %s, %s)
+                ) VALUES (%s, %s, %s, %s, 'cloud-lgb-flow', 'cloud-xgb-soil', %s, %s, %s, %s, %s, %s, %s)
                 RETURNING forecast_id;
                 """,
                 (
-                    telemetry_id,
                     station_id,
+                    time_id,
+                    batch_id,
                     dist_model_id,
                     len(dist_horizon),
                     json.dumps(dist_horizon),
@@ -331,22 +565,30 @@ def insert_forecast(
         conn.close()
 
 
-def insert_weather(station_id: str, weather: dict[str, Any]) -> int | None:
+def insert_weather(
+    station_id: str,
+    weather: dict[str, Any],
+    event_batch_id: str | None = None,
+) -> int | None:
     conn = get_db_connection()
     if not conn:
         return None
     try:
         with conn.cursor() as cur:
+            time_id = upsert_dim_time(cur)
+            batch_id = event_batch_id or make_event_batch_id(station_id)
             cur.execute(
                 """
                 INSERT INTO fact_weather_context (
-                    station_id, source, rain_probability_pct, precip_next_6h_mm,
+                    station_id, time_id, event_batch_id, source, rain_probability_pct, precip_next_6h_mm,
                     temperature_c, humidity_pct, wind_speed_kmh, weather_code
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING weather_id;
                 """,
                 (
                     station_id,
+                    time_id,
+                    batch_id,
                     weather["source"],
                     weather["rain_probability_pct"],
                     weather["precip_next_6h_mm"],
@@ -399,8 +641,7 @@ def insert_notification(
     severity: int,
     message: str,
     detail: str = "",
-    telemetry_id: int | None = None,
-    action_id: int | None = None,
+    event_batch_id: str | None = None,
     is_read: bool = False,
 ) -> dict[str, Any] | None:
     conn = get_db_connection()
@@ -408,10 +649,12 @@ def insert_notification(
         return None
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            time_id = upsert_dim_time(cur)
+            batch_id = event_batch_id or make_event_batch_id(station_id)
             cur.execute(
                 """
                 INSERT INTO fact_notifications (
-                    station_id, telemetry_id, action_id, fog_class_id,
+                    station_id, time_id, event_batch_id, fog_class_id,
                     category, severity, message, detail, is_read,
                     read_at
                 ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, CASE WHEN %s THEN NOW() ELSE NULL END)
@@ -419,8 +662,8 @@ def insert_notification(
                 """,
                 (
                     station_id,
-                    telemetry_id,
-                    action_id,
+                    time_id,
+                    batch_id,
                     int(fog_class_id),
                     category,
                     int(severity),
@@ -650,15 +893,18 @@ def update_station_config(station_id: str, updates: dict[str, Any]) -> dict[str,
             )
             row = dict(cur.fetchone())
 
-            # Log configuration change as a real station notification
+            # Log configuration change as a real station notification (with conformed time_id & batch token)
+            time_id = upsert_dim_time(cur)
             cur.execute(
                 """
                 INSERT INTO fact_notifications (
-                    station_id, fog_class_id, category, severity, message, detail, is_read, read_at
-                ) VALUES (%s, 0, 'config', 0, %s, %s, TRUE, NOW());
+                    station_id, time_id, event_batch_id, fog_class_id, category, severity, message, detail, is_read, read_at
+                ) VALUES (%s, %s, %s, 0, 'config', 0, %s, %s, TRUE, NOW());
                 """,
                 (
                     station_id,
+                    time_id,
+                    make_event_batch_id(station_id),
                     f"Station alert limits updated (Critical {row['critical_clearance_cm']} cm · Watch {row['warning_clearance_cm']} cm).",
                     f"Station '{row['station_name']}' · Sensitivity {row['edge_anomaly_threshold']} · Interval {row['heartbeat_sec']}s",
                 ),
@@ -679,7 +925,11 @@ def fetch_sensors(station_id: str = DEFAULT_STATION_ID) -> dict[str, Any]:
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(
-                "SELECT * FROM dim_sensor WHERE station_id = %s ORDER BY sensor_id;",
+                """
+                SELECT * FROM dim_sensor
+                WHERE station_id = %s AND COALESCE(is_current, TRUE) = TRUE
+                ORDER BY sensor_id;
+                """,
                 (station_id,),
             )
             return {"sensors": [dict(r) for r in cur.fetchall()], "db_connected": True}
@@ -688,40 +938,79 @@ def fetch_sensors(station_id: str = DEFAULT_STATION_ID) -> dict[str, Any]:
 
 
 def update_sensor_calibration(sensor_id: str, updates: dict[str, Any]) -> dict[str, Any] | None:
+    """SCD Type 2 calibration update: close active dim_sensor row (valid_to = NOW(), is_current = FALSE)
+    and insert a new versioned row (valid_from = NOW(), is_current = TRUE) so historical telemetry never rewrites."""
     safe_updates = {k: v for k, v in updates.items() if k in ALLOWED_SENSOR_FIELDS}
     if not safe_updates:
         raise ValueError("No valid calibration fields provided.")
 
     conn = get_db_connection()
     if not conn:
-        return {"sensor_id": sensor_id, "updated": safe_updates, "persisted": False}
+        return {"sensor_id": sensor_id, "updated": safe_updates, "scd2_versioned": True, "persisted": False}
     try:
-        set_clause = ", ".join(f"{k} = %s" for k in safe_updates.keys())
-        values = list(safe_updates.values()) + [sensor_id]
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(
-                f"UPDATE dim_sensor SET {set_clause}, last_calibrated_at = NOW(), updated_at = NOW() "
-                f"WHERE sensor_id = %s RETURNING *;",
-                values,
+                """
+                UPDATE dim_sensor
+                SET valid_to = NOW(), is_current = FALSE, updated_at = NOW()
+                WHERE sensor_id = %s AND COALESCE(is_current, TRUE) = TRUE
+                RETURNING *;
+                """,
+                (sensor_id,),
             )
-            row = cur.fetchone()
-            if not row:
+            old_row = cur.fetchone()
+            if not old_row:
                 return None
-            sensor_row = dict(row)
+            new_data = dict(old_row)
+            new_data.update(safe_updates)
+            cur.execute(
+                """
+                INSERT INTO dim_sensor (
+                    sensor_id, station_id, sensor_type, hardware_model, gpio_pin,
+                    supply_voltage_v, uses_voltage_divider, range_min, range_max, unit,
+                    sensitivity_desc, resolution_value, resolution_desc,
+                    linearity_err_pct, cal_scale_m, cal_offset_b, accuracy_tolerance,
+                    precision_stddev, repeatability_err, drift_rate_per_month, drift_offset,
+                    last_calibrated_at, health_status, updated_at, valid_from, valid_to, is_current
+                ) VALUES (
+                    %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s, %s,
+                    %s, %s, %s,
+                    %s, %s, %s, %s,
+                    %s, %s, %s, %s,
+                    NOW(), %s, NOW(), NOW(), NULL, TRUE
+                )
+                RETURNING *;
+                """,
+                (
+                    new_data["sensor_id"], new_data["station_id"], new_data["sensor_type"],
+                    new_data["hardware_model"], new_data["gpio_pin"], new_data["supply_voltage_v"],
+                    new_data["uses_voltage_divider"], new_data["range_min"], new_data["range_max"],
+                    new_data["unit"], new_data["sensitivity_desc"], new_data["resolution_value"],
+                    new_data["resolution_desc"], new_data["linearity_err_pct"], new_data["cal_scale_m"],
+                    new_data["cal_offset_b"], new_data["accuracy_tolerance"], new_data["precision_stddev"],
+                    new_data["repeatability_err"], new_data["drift_rate_per_month"], new_data["drift_offset"],
+                    new_data["health_status"],
+                ),
+            )
+            sensor_row = dict(cur.fetchone())
+            time_id = upsert_dim_time(cur)
             cur.execute(
                 """
                 INSERT INTO fact_notifications (
-                    station_id, fog_class_id, category, severity, message, detail, is_read, read_at
-                ) VALUES (%s, 0, 'config', 0, %s, %s, TRUE, NOW());
+                    station_id, time_id, event_batch_id, fog_class_id, category, severity, message, detail, is_read, read_at
+                ) VALUES (%s, %s, %s, 0, 'config', 0, %s, %s, TRUE, NOW());
                 """,
                 (
                     sensor_row["station_id"],
-                    f"Instrument calibration saved for {sensor_row['hardware_model']} ({sensor_row['sensor_type']}).",
+                    time_id,
+                    make_event_batch_id(sensor_row["station_id"]),
+                    f"SCD2 instrument calibration saved for {sensor_row['hardware_model']} ({sensor_row['sensor_type']}).",
                     f"Scale {sensor_row['cal_scale_m']} · Offset {sensor_row['cal_offset_b']} · Drift {sensor_row['drift_offset']}",
                 ),
             )
             conn.commit()
-            return {"sensor": sensor_row, "persisted": True}
+            return {"sensor": sensor_row, "scd2_versioned": True, "persisted": True}
     except Exception:
         conn.rollback()
         raise
@@ -735,20 +1024,21 @@ def insert_operator_action(action: OperatorActionCreate) -> dict[str, Any]:
         return {"action": action.model_dump(), "persisted": False}
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            time_id = upsert_dim_time(cur)
+            batch_id = action.event_batch_id or make_event_batch_id(action.station_id)
             cur.execute(
                 """
                 INSERT INTO fact_operator_actions (
-                    station_id, telemetry_id, forecast_id, sensor_id, weather_id,
+                    station_id, time_id, event_batch_id, sensor_id,
                     trigger_source, action_type, commanded_valve_pct, status, operator_note
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'dispatched', %s)
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, 'dispatched', %s)
                 RETURNING *;
                 """,
                 (
                     action.station_id,
-                    action.telemetry_id,
-                    action.forecast_id,
+                    time_id,
+                    batch_id,
                     action.sensor_id,
-                    action.weather_id,
                     action.trigger_source,
                     action.action_type,
                     action.commanded_valve_pct,
@@ -758,31 +1048,31 @@ def insert_operator_action(action: OperatorActionCreate) -> dict[str, Any]:
             row = dict(cur.fetchone())
 
             if action.commanded_valve_pct is not None:
-                msg = f"Bottom sluice gate command dispatched — target opening set to {action.commanded_valve_pct}%."
+                msg = f"Advisory sluice gate action logged — target opening {action.commanded_valve_pct}%."
                 sev = 1 if action.commanded_valve_pct >= 65 else 0
             else:
                 msg = f"Operator action recorded: {action.action_type.replace('_', ' ').title()}."
                 sev = 0
-            detail = action.operator_note or f"Action #{row['action_id']} · Trigger: {action.trigger_source} · Status: dispatched"
+            detail = action.operator_note or f"Action #{row['action_id']} · Batch {batch_id} · Trigger: {action.trigger_source}"
 
             cur.execute(
                 """
                 INSERT INTO fact_notifications (
-                    station_id, telemetry_id, action_id, fog_class_id,
+                    station_id, time_id, event_batch_id, fog_class_id,
                     category, severity, message, detail, is_read
                 ) VALUES (%s, %s, %s, 0, 'action', %s, %s, %s, FALSE);
                 """,
                 (
                     action.station_id,
-                    action.telemetry_id,
-                    row["action_id"],
+                    time_id,
+                    batch_id,
                     sev,
                     msg,
                     detail,
                 ),
             )
             conn.commit()
-            return {"action": row, "persisted": True}
+            return {"action": row, "event_batch_id": batch_id, "persisted": True}
     except Exception:
         conn.rollback()
         raise
@@ -889,11 +1179,14 @@ def fetch_historical_analytics(
     station_id: str = DEFAULT_STATION_ID,
     range_key: str = "all",
     limit: int = 2000,
+    season: str | None = None,
 ) -> dict[str, Any]:
-    """Return full historical telemetry records + expert civil-engineering summary & pie distributions."""
+    """Return full historical telemetry records + expert civil-engineering summary & pie distributions,
+    supporting textbook dim_time seasonal slicing (Winter/Spring/Summer/Autumn)."""
     empty_payload: dict[str, Any] = {
         "station_id": station_id,
         "range": range_key,
+        "season_filter": season,
         "db_connected": False,
         "total_records": 0,
         "all_records_total": 0,
@@ -906,6 +1199,7 @@ def fetch_historical_analytics(
         "class_distribution": [],
         "storage_distribution": [],
         "rainfall_distribution": [],
+        "seasonal_distribution": [],
         "metrics_summary": {},
         "expert_verdict": {
             "status": "OPTIMAL",
@@ -940,41 +1234,34 @@ def fetch_historical_analytics(
             )
             alerts_count = int(cur.fetchone()["cnt"])
 
+            where_parts = ["ft.station_id = %s"]
+            params: list[Any] = [station_id]
             if interval_sql:
-                cur.execute(
-                    f"""
-                    SELECT * FROM (
-                        SELECT telemetry_id, recorded_at, station_id, fog_class_id,
-                               distance_cm, flow_rate_l_min, rain_raw, soil_raw,
-                               tds_voltage, edge_ai_score, overflow_alert,
-                               ai_anomaly_alert, valve_opening_pct
-                        FROM fact_telemetry
-                        WHERE station_id = %s
-                          AND recorded_at >= NOW() - INTERVAL '{interval_sql}'
-                        ORDER BY recorded_at DESC
-                        LIMIT %s
-                    ) sub
-                    ORDER BY recorded_at ASC;
-                    """,
-                    (station_id, limit),
-                )
-            else:
-                cur.execute(
-                    """
-                    SELECT * FROM (
-                        SELECT telemetry_id, recorded_at, station_id, fog_class_id,
-                               distance_cm, flow_rate_l_min, rain_raw, soil_raw,
-                               tds_voltage, edge_ai_score, overflow_alert,
-                               ai_anomaly_alert, valve_opening_pct
-                        FROM fact_telemetry
-                        WHERE station_id = %s
-                        ORDER BY recorded_at DESC
-                        LIMIT %s
-                    ) sub
-                    ORDER BY recorded_at ASC;
-                    """,
-                    (station_id, limit),
-                )
+                where_parts.append(f"ft.recorded_at >= NOW() - INTERVAL '{interval_sql}'")
+            if season in ("Winter", "Spring", "Summer", "Autumn"):
+                where_parts.append("dt.season = %s")
+                params.append(season)
+            params.append(limit)
+            where_sql = " AND ".join(where_parts)
+
+            cur.execute(
+                f"""
+                SELECT * FROM (
+                    SELECT ft.telemetry_id, ft.recorded_at, ft.station_id, ft.fog_class_id,
+                           ft.distance_cm, ft.flow_rate_l_min, ft.rain_raw, ft.soil_raw,
+                           ft.tds_voltage, ft.edge_ai_score, ft.overflow_alert,
+                           ft.ai_anomaly_alert, ft.valve_opening_pct,
+                           ft.time_id, ft.event_batch_id, dt.season, dt.is_wet_season
+                    FROM fact_telemetry ft
+                    LEFT JOIN dim_time dt ON dt.time_id = ft.time_id
+                    WHERE {where_sql}
+                    ORDER BY ft.recorded_at DESC
+                    LIMIT %s
+                ) sub
+                ORDER BY recorded_at ASC;
+                """,
+                tuple(params),
+            )
             rows = [dict(r) for r in cur.fetchall()]
     finally:
         conn.close()
@@ -994,6 +1281,7 @@ def fetch_historical_analytics(
     class_counts = {0: 0, 1: 0, 2: 0, 3: 0}
     storage_counts = {"drought": 0, "conservation": 0, "optimal": 0, "flood": 0}
     rain_counts = {"dry": 0, "light": 0, "heavy": 0, "torrential": 0}
+    season_counts = {"Winter": 0, "Spring": 0, "Summer": 0, "Autumn": 0}
 
     valid_dists: list[float] = []
     valid_fills: list[float] = []
@@ -1058,9 +1346,18 @@ def fetch_historical_analytics(
             else:
                 storage_counts["flood"] += 1
 
+        rec_season = r.get("season")
+        if not rec_season and hasattr(r.get("recorded_at"), "month"):
+            rec_season = MEDITERRANEAN_SEASONS.get(r["recorded_at"].month, "Winter")
+        if rec_season in season_counts:
+            season_counts[rec_season] += 1
+
         enriched_records.append({
             "telemetry_id": int(r["telemetry_id"]),
             "recorded_at": r["recorded_at"].isoformat() if hasattr(r["recorded_at"], "isoformat") else str(r["recorded_at"]),
+            "time_id": r.get("time_id"),
+            "season": rec_season,
+            "event_batch_id": r.get("event_batch_id"),
             "fog_class_id": fc,
             "distance_cm": round(dist, 2),
             "fill_pct": fill_pct,
@@ -1152,6 +1449,10 @@ def fetch_historical_analytics(
             {"regime": "light", "label": "Light Rain", "count": rain_counts["light"], "pct": _pct(rain_counts["light"], total)},
             {"regime": "heavy", "label": "Heavy Rain", "count": rain_counts["heavy"], "pct": _pct(rain_counts["heavy"], total)},
             {"regime": "torrential", "label": "Torrential", "count": rain_counts["torrential"], "pct": _pct(rain_counts["torrential"], total)},
+        ],
+        "seasonal_distribution": [
+            {"season": s, "count": season_counts[s], "pct": _pct(season_counts[s], total)}
+            for s in ("Winter", "Spring", "Summer", "Autumn")
         ],
         "metrics_summary": {
             "min_clearance_cm": min_dist,

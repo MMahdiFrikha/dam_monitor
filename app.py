@@ -2,7 +2,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from config import DATABASE_URL, REFERENCE_DAM_NAME
+from config import DATABASE_URL, GEMINI_API_KEY, GEMINI_MODEL, REFERENCE_DAM_NAME
 import database as db
 from routers import dashboard, mcp, predict
 from services.forecaster import forecaster
@@ -44,6 +44,10 @@ def home():
         "db_configured": bool(DATABASE_URL),
         "reference_dam": REFERENCE_DAM_NAME,
         "mcp_endpoint": "/mcp",
+        "mcp_chat_endpoint": "/mcp/chat",
         "mcp_version": "2.0.0",
+        "gemini_llm_configured": bool(GEMINI_API_KEY),
+        "gemini_model": GEMINI_MODEL,
+        "constellation_schema": "5-dim (dim_time + SCD2 dim_sensor) x 5-fact (zero fact-to-fact FKs)",
         "mcp_capabilities": {"tools": len(mcp.MCP_TOOLS), "resources": len(mcp.MCP_RESOURCES), "prompts": len(mcp.MCP_PROMPTS)},
     }

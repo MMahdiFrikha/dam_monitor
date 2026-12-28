@@ -56,6 +56,7 @@ class OperatorActionCreate(BaseModel):
     forecast_id: int | None = None
     sensor_id: str | None = None
     weather_id: int | None = None
+    event_batch_id: str | None = None
     trigger_source: str = Field(default="manual", pattern="^(telemetry|forecast|sensor_fault|weather|manual)$")
     action_type: str = Field(..., min_length=2, max_length=64)
     commanded_valve_pct: int | None = Field(default=None, ge=0, le=100)
@@ -85,3 +86,9 @@ class McpRequest(BaseModel):
     id: str | int | None = 1
     method: str
     params: dict[str, Any] = Field(default_factory=dict)
+
+
+class McpChatRequest(BaseModel):
+    question: str = Field(..., min_length=2, max_length=1500)
+    station_id: str = Field(default="0")
+    previous_interaction_id: str | None = Field(default=None)
